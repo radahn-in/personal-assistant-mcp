@@ -368,8 +368,16 @@ dependencies = [
     { name = "mcp", extra = ["cli"] },
 ]
 
+[package.dev-dependencies]
+dev = [
+    { name = "pydantic" },
+]
+
 [package.metadata]
 requires-dist = [{ name = "mcp", extras = ["cli"], specifier = ">=2.1.1" }]
+
+[package.metadata.requires-dev]
+dev = [{ name = "pydantic", specifier = ">=2.13.4" }]
 
 [[package]]
 name = "pycparser"
