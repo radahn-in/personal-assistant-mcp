@@ -57,6 +57,13 @@ def list_events() -> list[Event]:
     return _read_all()
 
 
+def get_event(event_id: str) -> Event | None:
+    for e in _read_all():
+        if e.id == event_id:
+            return e
+    return None
+
+
 def update_event(event_id: str, payload: EventUpdate) -> Event | None:
     events = _read_all()
     for e in events:

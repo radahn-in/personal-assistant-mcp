@@ -59,3 +59,12 @@ def update_task(task_id: str, payload: TaskUpdate) -> Task | None:
             _write_all(tasks)
             return t
     return None
+
+
+def delete_task(task_id: str) -> bool:
+    tasks = _read_all()
+    remaining = [t for t in tasks if t.id != task_id]
+    if len(remaining) == len(tasks):
+        return False
+    _write_all(remaining)
+    return True

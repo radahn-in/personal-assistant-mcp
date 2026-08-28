@@ -1,10 +1,19 @@
+from core.approval import check_approval
+from core.audit_log import log_action
 from schemas.task_schemas import TaskCreate, TaskStatus
-from storage.task_store import add_task, complete_task, list_tasks
+from storage.task_store import (
+    add_task,
+    complete_task,
+    delete_task,
+    list_tasks,
+)
 
 
 def create_task(title: str, notes: str | None = None) -> dict:
-    """Create a new Task"""
-    task = add_task(TaskCreate(title=title, notes=notes))
+    """Create a new task."""
+    payload = TaskCreate(title=title, notes=notes)
+    task = add_task(payload)
+    log_action("create", "create_task", payload.model_dump(mode="json"), "success")
     return task.model_dump(mode="json")
 
 
@@ -18,6 +27,44 @@ def get_tasks(status: str | None = None) -> list[dict]:
 def mark_task_done(task_id: str) -> dict | None:
     """Mark a task as completed by its id."""
     task = complete_task(task_id)
+    log_action(
+        "update",
+        "mark_task_done",
+        {"task_id": task_id},
+        "success" if task else "not_found",
+    )
     if task is None:
         return None
     return task.model_dump(mode="json")
+
+
+def remove_task(task_id: str) -> dict:
+    """Request deletion of a task. This ALWAYS requires confirmation and will
+    NOT delete anything — it only reports whether the task exists and that
+    confirmation is needed. To actually delete, call confirm_delete_task
+    only after the user has explicitly said yes in this conversation."""
+    decision = check_approval(
+        "delete", "remove_task", {"task_id": task_id}, confirmed=False
+    )
+    log_action(
+        "delete",
+        "remove_task",
+        {"task_id": task_id},
+        "blocked",
+        {"reason": decision.reason},
+    )
+    return {"deleted": False, "reason": decision.reason, "task_id": task_id}
+
+
+def confirm_delete_task(task_id: str) -> dict:
+    """Actually delete a task. ONLY call this after the user has explicitly
+    confirmed they want the task deleted in this conversation — never call
+    this as a first step or without an explicit prior 'yes' from the user."""
+    deleted = delete_task(task_id)
+    log_action(
+        "delete",
+        "confirm_delete_task",
+        {"task_id": task_id},
+        "success" if deleted else "not_found",
+    )
+    return {"deleted": deleted}

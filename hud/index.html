@@ -1,0 +1,287 @@
+<!doctype html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8" />
+    <title>JARVIS HUD</title>
+    <style>
+        :root {
+            --bg: #0a0e0f;
+            --panel: #111716;
+            --border: #1e2b28;
+            --text: #c8f0e0;
+            --dim: #5a7a70;
+            --accent: #3ddc97;
+            --warn: #e6b450;
+            --danger: #e65a5a;
+        }
+
+        * {
+            box-sizing: border-box;
+        }
+
+        body {
+            margin: 0;
+            background: var(--bg);
+            color: var(--text);
+            font-family: "SF Mono", "Fira Code", Consolas, monospace;
+            font-size: 14px;
+            padding: 24px;
+        }
+
+        h1 {
+            font-size: 16px;
+            letter-spacing: 3px;
+            color: var(--accent);
+            margin: 0 0 4px 0;
+            text-transform: uppercase;
+        }
+
+        .subtitle {
+            color: var(--dim);
+            font-size: 12px;
+            margin-bottom: 24px;
+        }
+
+        .grid {
+            display: grid;
+            grid-template-columns: 1fr 1fr;
+            grid-template-rows: auto 1fr;
+            gap: 16px;
+            height: calc(100vh - 100px);
+        }
+
+        .panel {
+            background: var(--panel);
+            border: 1px solid var(--border);
+            border-radius: 4px;
+            padding: 16px;
+            overflow-y: auto;
+        }
+
+        .panel-title {
+            color: var(--accent);
+            font-size: 11px;
+            letter-spacing: 2px;
+            text-transform: uppercase;
+            margin-bottom: 12px;
+            border-bottom: 1px solid var(--border);
+            padding-bottom: 8px;
+        }
+
+        .row {
+            padding: 8px 0;
+            border-bottom: 1px solid var(--border);
+            font-size: 13px;
+        }
+
+        .row:last-child {
+            border-bottom: none;
+        }
+
+        .row-title {
+            color: var(--text);
+        }
+
+        .row-meta {
+            color: var(--dim);
+            font-size: 11px;
+            margin-top: 2px;
+        }
+
+        .status-pending {
+            color: var(--warn);
+        }
+
+        .status-done {
+            color: var(--dim);
+            text-decoration: line-through;
+        }
+
+        .log-success {
+            color: var(--accent);
+        }
+
+        .log-blocked {
+            color: var(--warn);
+        }
+
+        .log-error {
+            color: var(--danger);
+        }
+
+        .empty {
+            color: var(--dim);
+            font-style: italic;
+            padding: 8px 0;
+        }
+
+        #activity {
+            grid-column: 1 / 3;
+        }
+    </style>
+</head>
+
+<body>
+    <h1>Jarvis</h1>
+    <div class="subtitle">
+        <span id="clock">connecting...</span>
+        &nbsp;·&nbsp;
+        <input type="date" id="dateFilter" style="
+          background: #111717;
+          color: #c9f0e0;
+          border: 2px solid #1e2b28;
+          border-radius: 4px;
+          padding: 3px 6px;
+          font-family: inherit;
+          font-size: 13px;
+        " />
+        <button id="todayBtn" style="
+          background: #111717;
+          color: #4ddc97;
+          border: 2px solid #1e2b28;
+          border-radius: 4px;
+          padding: 3px 8px;
+          font-family: inherit;
+          font-size: 13px;
+          cursor: pointer;
+        ">
+            today
+        </button>
+    </div>
+
+    <div class="grid">
+        <div class="panel">
+            <div class="panel-title">Tasks</div>
+            <div id="tasks"></div>
+        </div>
+        <div class="panel">
+            <div class="panel-title">Calendar</div>
+            <div id="events"></div>
+        </div>
+        <div class="panel" id="activity">
+            <div class="panel-title">Recent Activity</div>
+            <div id="log"></div>
+        </div>
+    </div>
+
+    <script>
+        function fmtTime(iso) {
+            if (!iso) return "";
+            const d = new Date(iso);
+            return d.toLocaleString(undefined, {
+                month: "short",
+                day: "numeric",
+                hour: "2-digit",
+                minute: "2-digit",
+            });
+        }
+        function toLocalDateStr(d) {
+            const year = d.getFullYear();
+            const month = String(d.getMonth() + 1).padStart(2, "0");
+            const day = String(d.getDate()).padStart(2, "0");
+            return `${year}-${month}-${day}`;
+        }
+
+        function todayISO() {
+            return toLocalDateStr(new Date());
+        }
+
+        function sameDate(iso, dateStr) {
+            if (!iso) return false;
+            return toLocalDateStr(new Date(iso)) === dateStr;
+        }
+
+        let selectedDate = todayISO();
+        let lastState = null;
+        function render(state) {
+            lastState = state;
+            document.getElementById("clock").textContent = "last sync " + fmtTime(state.server_time);
+
+            const tasksEl = document.getElementById("tasks");
+            const tasksOnDate = state.tasks.filter(
+                (t) => sameDate(t.created_at, selectedDate) || sameDate(t.completed_at, selectedDate),
+            );
+            tasksEl.innerHTML = "";
+            if (tasksOnDate.length === 0) {
+                tasksEl.innerHTML = '<div class="empty">no tasks for this date</div>';
+            } else {
+                tasksOnDate.forEach((t) => {
+                    const row = document.createElement("div");
+                    row.className = "row";
+                    row.innerHTML = `
+      <div class="row-title ${t.status === "done" ? "status-done" : "status-pending"}">${t.title}</div>
+      <div class="row-meta">${t.status} · ${fmtTime(t.status === "done" ? t.completed_at : t.created_at)}</div>
+    `;
+                    tasksEl.appendChild(row);
+                });
+            }
+
+            const eventsEl = document.getElementById("events");
+            const eventsOnDate = state.events
+                .filter((e) => sameDate(e.start, selectedDate))
+                .sort((a, b) => new Date(a.start) - new Date(b.start));
+            eventsEl.innerHTML = "";
+            if (eventsOnDate.length === 0) {
+                eventsEl.innerHTML = '<div class="empty">no events for this date</div>';
+            } else {
+                eventsOnDate.forEach((e) => {
+                    const row = document.createElement("div");
+                    row.className = "row";
+                    row.innerHTML = `
+      <div class="row-title">${e.title}</div>
+      <div class="row-meta">${fmtTime(e.start)} → ${fmtTime(e.end)}</div>
+    `;
+                    eventsEl.appendChild(row);
+                });
+            }
+
+            const logEl = document.getElementById("log");
+            const logOnDate = state.log.filter((entry) => sameDate(entry.timestamp, selectedDate));
+            logEl.innerHTML = "";
+            if (logOnDate.length === 0) {
+                logEl.innerHTML = '<div class="empty">no activity for this date</div>';
+            } else {
+                logOnDate.forEach((entry) => {
+                    const cls =
+                        entry.result === "success"
+                            ? "log-success"
+                            : entry.result === "blocked"
+                                ? "log-blocked"
+                                : "log-error";
+                    const row = document.createElement("div");
+                    row.className = "row";
+                    row.innerHTML = `
+      <div class="row-title ${cls}">${entry.action} · ${entry.tool}</div>
+      <div class="row-meta">${entry.result}${entry.details?.reason ? " — " + entry.details.reason : ""} · ${fmtTime(entry.timestamp)}</div>
+    `;
+                    logEl.appendChild(row);
+                });
+            }
+        }
+        document.getElementById("dateFilter").value = selectedDate;
+        document.getElementById("dateFilter").addEventListener("change", (e) => {
+            selectedDate = e.target.value || todayISO();
+            if (lastState) render(lastState);
+        });
+        document.getElementById("todayBtn").addEventListener("click", () => {
+            selectedDate = todayISO();
+            document.getElementById("dateFilter").value = selectedDate;
+            if (lastState) render(lastState);
+        });
+        async function poll() {
+            try {
+                const res = await fetch("/api/state");
+                const state = await res.json();
+                render(state);
+            } catch (e) {
+                document.getElementById("clock").textContent = "disconnected";
+            }
+        }
+
+        poll();
+        setInterval(poll, 5000);
+    </script>
+</body>
+
+</html>
