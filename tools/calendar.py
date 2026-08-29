@@ -10,6 +10,7 @@ from storage.calendar_store import (
     list_events,
     update_event,
 )
+from tools.vault import create_note, edit_note, remove_note
 
 
 def create_event(
@@ -52,6 +53,19 @@ def create_event(
         "add_event should always return an event when allow_conflict=True"
     )
     log_action("create", "create_event", payload.model_dump(mode="json"), "success")
+
+    try:
+        create_note(
+            id=event.id,
+            note_type="event",
+            title=event.title,
+            content=f"{notes or event.title}\n\nWhen: {event.start} to {event.end}",
+            status="scheduled",
+            tags=["event"],
+        )
+    except Exception:
+        pass
+
     return {"created": True, "event": event.model_dump(mode="json")}
 
 
@@ -67,7 +81,8 @@ def edit_event(
     notes: str | None = None,
 ) -> dict:
     """Update an event. Title/notes-only edits apply immediately. If start or
-    reports the requesteand any conflicts. To actually reschedule, call
+    end is provided (a reschedule), this will NOT apply the change — it only
+    reports the request and any conflicts. To actually reschedule, call
     confirm_reschedule_event only after the user has explicitly said yes."""
     is_reschedule = start is not None or end is not None
     payload = EventUpdate(title=title, start=start, end=end, notes=notes)  # type: ignore[arg-type]
@@ -101,6 +116,21 @@ def edit_event(
         {"event_id": event_id, **payload.model_dump(mode="json")},
         "success" if event else "not_found",
     )
+
+    if event:
+        try:
+            note_updates = {}
+            if title is not None:
+                note_updates["title"] = title
+            if notes is not None:
+                note_updates["content"] = (
+                    f"{notes}\n\nWhen: {event.start} to {event.end}"
+                )
+            if note_updates:
+                edit_note("event", event_id, **note_updates)
+        except Exception:
+            pass
+
     return {
         "updated": event is not None,
         "event": event.model_dump(mode="json") if event else None,
@@ -134,6 +164,13 @@ def confirm_delete_event(event_id: str) -> dict:
         {"event_id": event_id},
         "success" if deleted else "not_found",
     )
+
+    if deleted:
+        try:
+            remove_note("event", event_id)
+        except Exception:
+            pass
+
     return {"deleted": deleted}
 
 
@@ -167,6 +204,18 @@ def confirm_reschedule_event(event_id: str, start: str, end: str) -> dict:
         {"event_id": event_id, **payload.model_dump(mode="json")},
         "success" if event else "not_found",
     )
+
+    if event:
+        try:
+            edit_note(
+                "event",
+                event_id,
+                status="rescheduled",
+                content=f"{event.notes or event.title}\n\nWhen: {event.start} to {event.end}",
+            )
+        except Exception:
+            pass
+
     return {
         "updated": event is not None,
         "event": event.model_dump(mode="json") if event else None,

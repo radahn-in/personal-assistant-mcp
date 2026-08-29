@@ -16,6 +16,16 @@ from tools.tasks import (
     remove_task,
 )
 
+from tools.vault import (
+    create_note,
+    get_note,
+    edit_note,
+    remove_note,
+    find_notes,
+    list_all_notes,
+    check_links,
+)
+
 mcp = MCPServer("personal-assistant")
 # tasks
 mcp.tool()(create_task)
@@ -30,5 +40,13 @@ mcp.tool()(edit_event)
 mcp.tool()(remove_event)
 mcp.tool()(confirm_delete_event)
 mcp.tool()(confirm_reschedule_event)
+# vault
+mcp.tool()(create_note)
+mcp.tool()(get_note)
+mcp.tool()(edit_note)
+mcp.tool()(remove_note)
+mcp.tool()(find_notes)
+mcp.tool()(list_all_notes)
+mcp.tool()(check_links)
 if __name__ == "__main__":
     mcp.run()

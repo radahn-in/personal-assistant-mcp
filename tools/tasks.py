@@ -7,6 +7,7 @@ from storage.task_store import (
     delete_task,
     list_tasks,
 )
+from tools.vault import create_note, edit_note, remove_note
 
 
 def create_task(title: str, notes: str | None = None) -> dict:
@@ -14,6 +15,19 @@ def create_task(title: str, notes: str | None = None) -> dict:
     payload = TaskCreate(title=title, notes=notes)
     task = add_task(payload)
     log_action("create", "create_task", payload.model_dump(mode="json"), "success")
+
+    try:
+        create_note(
+            id=task.id,
+            note_type="task",
+            title=task.title,
+            content=notes or task.title,
+            status=task.status.value,
+            tags=["task"],
+        )
+    except Exception:
+        pass  # vault note is a side-effect, must never break task creation
+
     return task.model_dump(mode="json")
 
 
@@ -35,6 +49,12 @@ def mark_task_done(task_id: str) -> dict | None:
     )
     if task is None:
         return None
+
+    try:
+        edit_note("task", task_id, status="done")
+    except Exception:
+        pass
+
     return task.model_dump(mode="json")
 
 
@@ -67,4 +87,11 @@ def confirm_delete_task(task_id: str) -> dict:
         {"task_id": task_id},
         "success" if deleted else "not_found",
     )
+
+    if deleted:
+        try:
+            remove_note("task", task_id)
+        except Exception:
+            pass
+
     return {"deleted": deleted}
