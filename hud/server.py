@@ -2,9 +2,11 @@ import json
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+import re
 
 ROOT = Path(__file__).resolve().parent.parent
 DATA = ROOT / "data"
+VAULT = DATA / "vault"
 
 
 def _read_json(path: Path, default):
@@ -62,8 +64,73 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(body)
             return
 
+        if self.path == "/api/graph":
+            graph = _build_graph()
+            self._send_json(graph)
+            return
+
         self.send_response(404)
         self.end_headers()
+
+
+def _parse_note_for_graph(path: Path) -> dict | None:
+    text = path.read_text()
+    parts = text.split("---", 2)
+    if len(parts) < 3:
+        return None
+    fm_text, body = parts[1], parts[2]
+
+    fields = {}
+    for line in fm_text.strip().splitlines():
+        if ":" not in line:
+            continue
+        key, _, value = line.partition(":")
+        fields[key.strip()] = value.strip()
+
+    links = re.findall(r"\[\[([^\]]+)\]\]", body)
+
+    return {
+        "id": fields.get("id", path.stem),
+        "type": fields.get("type", "note"),
+        "title": fields.get("title", path.stem),
+        "status": fields.get("status") or None,
+        "links": links,
+    }
+
+
+def _build_graph(include_archived: bool = False) -> dict:
+    nodes = []
+    title_to_id = {}
+
+    if VAULT.exists():
+        for path in VAULT.glob("*.md"):
+            note = _parse_note_for_graph(path)
+            if note:
+                nodes.append(note)
+                title_to_id[note["title"]] = note["id"]
+
+    if include_archived and (VAULT / "archive").exists():
+        for path in (VAULT / "archive").glob("*.md"):
+            note = _parse_note_for_graph(path)
+            if note:
+                note["archived"] = True
+                nodes.append(note)
+                title_to_id[note["title"]] = note["id"]
+
+    edges = []
+    for note in nodes:
+        for link_title in note["links"]:
+            target_id = title_to_id.get(link_title)
+            edges.append(
+                {
+                    "source": note["id"],
+                    "target": target_id,  # None if dangling
+                    "target_title": link_title,
+                    "dangling": target_id is None,
+                }
+            )
+
+    return {"nodes": nodes, "edges": edges}
 
 
 if __name__ == "__main__":
