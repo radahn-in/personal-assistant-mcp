@@ -1,16 +1,45 @@
 import re
-from datetime import datetime
 from pathlib import Path
 
+from schemas.timeutil import now_utc
 from schemas.vault_schemas import Note, NoteCreate, NoteUpdate
 
 VAULT_PATH = Path(__file__).resolve().parent.parent / "data" / "vault"
 ARCHIVE_PATH = VAULT_PATH / "archive"
 
 
+NOTE_TYPES = frozenset({"task", "event"})
+_ID_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")
+
+
+class InvalidNoteRef(ValueError):
+    """note_type/id that can't safely become a file name inside the vault."""
+
+
 def _note_path(note_type: str, note_id: str, archived: bool = False) -> Path:
+    # note_type and note_id come straight from tool arguments, i.e. from the
+    # model. Unchecked, id="../../server" would write outside the vault.
+    if note_type not in NOTE_TYPES:
+        raise InvalidNoteRef(
+            f"note_type must be one of {sorted(NOTE_TYPES)}, got {note_type!r}"
+        )
+    if not _ID_RE.fullmatch(note_id):
+        raise InvalidNoteRef(
+            "note id may only contain letters, digits, '-' and '_' "
+            f"(max 64 chars), got {note_id!r}"
+        )
     base = ARCHIVE_PATH if archived else VAULT_PATH
-    return base / f"{note_type}-{note_id}.md"
+    path = base / f"{note_type}-{note_id}.md"
+    # Belt and braces: the regex already rules out separators and '..'.
+    if not path.resolve().is_relative_to(base.resolve()):
+        raise InvalidNoteRef(f"note path escapes the vault: {path}")
+    return path
+
+
+def _one_line(value: str) -> str:
+    # Frontmatter is one field per line; a newline in a title would let it
+    # inject extra fields (or a fake '---' terminator).
+    return " ".join(value.splitlines()).strip()
 
 
 def _serialize(note: Note) -> str:
@@ -18,8 +47,8 @@ def _serialize(note: Note) -> str:
         "---",
         f"id: {note.id}",
         f"type: {note.note_type}",
-        f"title: {note.title}",
-        f"status: {note.status or ''}",
+        f"title: {_one_line(note.title)}",
+        f"status: {_one_line(note.status or '')}",
         f"created: {note.created_at.isoformat()}",
         f"updated: {note.updated_at.isoformat()}",
     ]
@@ -41,13 +70,19 @@ def _serialize(note: Note) -> str:
 
 def _deserialize(text: str) -> dict:
     """Pull fields out of frontmatter + body without a YAML dependency."""
-    parts = text.split("---", 2)
-    if len(parts) < 3:
-        raise ValueError("malformed note: missing frontmatter delimiters")
-    fm_text, body = parts[1], parts[2].strip()
+    # Split on delimiter *lines*, not on any "---" substring, so a title or
+    # body containing "---" doesn't break parsing.
+    lines = text.splitlines()
+    if not lines or lines[0].strip() != "---":
+        raise ValueError("malformed note: missing opening frontmatter delimiter")
+    try:
+        close = next(i for i, line in enumerate(lines[1:], 1) if line.strip() == "---")
+    except StopIteration:
+        raise ValueError("malformed note: missing closing frontmatter delimiter")
+    fm_lines, body = lines[1:close], "\n".join(lines[close + 1 :]).strip()
 
     fields = {}
-    for line in fm_text.strip().splitlines():
+    for line in fm_lines:
         if ":" not in line:
             continue
         key, _, value = line.partition(":")
@@ -75,7 +110,7 @@ def _deserialize(text: str) -> dict:
 
 
 def write_note(payload: NoteCreate) -> Note:
-    now = datetime.utcnow()
+    now = now_utc()
     note = Note(
         id=payload.id,
         note_type=payload.note_type,
@@ -131,7 +166,7 @@ def update_note(note_type: str, note_id: str, payload: NoteUpdate) -> Note | Non
         tags=raw["tags"],
         links=raw["links"],
         created_at=raw["created_at"],
-        updated_at=datetime.utcnow(),
+        updated_at=now_utc(),
         archived_at=raw["archived_at"],
     )
     path.write_text(_serialize(note))
@@ -152,8 +187,8 @@ def archive_note(note_type: str, note_id: str) -> bool:
         tags=raw["tags"],
         links=raw["links"],
         created_at=raw["created_at"],
-        updated_at=datetime.utcnow(),
-        archived_at=datetime.utcnow(),
+        updated_at=now_utc(),
+        archived_at=now_utc(),
     )
     ARCHIVE_PATH.mkdir(parents=True, exist_ok=True)
     _note_path(note_type, note_id, archived=True).write_text(_serialize(note))

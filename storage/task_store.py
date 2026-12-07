@@ -1,8 +1,8 @@
 import json
 from pathlib import Path
-from datetime import datetime
 
 from schemas.task_schemas import Task, TaskCreate, TaskStatus, TaskUpdate
+from schemas.timeutil import now_utc
 
 DATA_PATH = Path(__file__).resolve().parent.parent / "data" / "tasks.json"
 
@@ -39,12 +39,19 @@ def list_tasks(status: TaskStatus | None = None) -> list[Task]:
     return tasks
 
 
+def get_task(task_id: str) -> Task | None:
+    for t in _read_all():
+        if t.id == task_id:
+            return t
+    return None
+
+
 def complete_task(task_id: str) -> Task | None:
     tasks = _read_all()
     for t in tasks:
         if t.id == task_id:
             t.status = TaskStatus.done
-            t.completed_at = datetime.utcnow()
+            t.completed_at = now_utc()
             _write_all(tasks)
             return t
     return None

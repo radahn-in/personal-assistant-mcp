@@ -1,6 +1,10 @@
+from contextlib import contextmanager
+
 from core.audit_log import log_action
+from core.errors import ToolError, parse
 from schemas.vault_schemas import NoteCreate, NoteUpdate
 from storage.obsidian_store import (
+    InvalidNoteRef,
     archive_note,
     find_dangling_links,
     get_note_by_id,
@@ -9,6 +13,15 @@ from storage.obsidian_store import (
     update_note,
     write_note,
 )
+
+
+@contextmanager
+def _note_ref():
+    """Report a bad note_type/id (e.g. a path-traversal attempt) as a ToolError."""
+    try:
+        yield
+    except InvalidNoteRef as exc:
+        raise ToolError(str(exc)) from None
 
 
 def create_note(
@@ -22,7 +35,8 @@ def create_note(
 ) -> dict:
     """Create a vault note. id/note_type should match the task or event
     this note represents (e.g. note_type='task', id=the task's own id)."""
-    payload = NoteCreate(
+    payload = parse(
+        NoteCreate,
         id=id,
         note_type=note_type,
         title=title,
@@ -31,15 +45,19 @@ def create_note(
         tags=tags or [],
         links=links or [],
     )
-    note = write_note(payload)
+    with _note_ref():
+        note = write_note(payload)
     log_action("create", "create_note", payload.model_dump(mode="json"), "success")
     return note.model_dump(mode="json")
 
 
-def get_note(note_type: str, id: str) -> dict | None:
+def get_note(note_type: str, id: str) -> dict:
     """Fetch a note by its type and id."""
-    note = get_note_by_id(note_type, id)
-    return note.model_dump(mode="json") if note else None
+    with _note_ref():
+        note = get_note_by_id(note_type, id)
+    if note is None:
+        raise ToolError(f"No {note_type} note with id {id!r}.")
+    return note.model_dump(mode="json")
 
 
 def edit_note(
@@ -50,12 +68,13 @@ def edit_note(
     status: str | None = None,
     tags: list[str] | None = None,
     links: list[str] | None = None,
-) -> dict | None:
+) -> dict:
     """Update fields on an existing note."""
     payload = NoteUpdate(
         title=title, content=content, status=status, tags=tags, links=links
     )
-    note = update_note(note_type, id, payload)
+    with _note_ref():
+        note = update_note(note_type, id, payload)
     log_action(
         "update",
         "edit_note",
@@ -66,12 +85,15 @@ def edit_note(
         },
         "success" if note else "not_found",
     )
-    return note.model_dump(mode="json") if note else None
+    if note is None:
+        raise ToolError(f"No active {note_type} note with id {id!r}.")
+    return note.model_dump(mode="json")
 
 
 def remove_note(note_type: str, id: str) -> dict:
     """Archive a note (moves it to the vault's archive/ folder, doesn't delete it)."""
-    archived = archive_note(note_type, id)
+    with _note_ref():
+        archived = archive_note(note_type, id)
     log_action(
         "archive",
         "remove_note",

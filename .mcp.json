@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "personal-assistant": {
+      "type": "stdio",
+      "command": "uv",
+      "args": ["run", "python", "server.py"]
+    }
+  }
+}

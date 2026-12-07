@@ -1,5 +1,4 @@
 import json
-from os import eventfd_write
 from pathlib import Path
 
 from schemas.calendar_schemas import Event, EventCreate, EventUpdate

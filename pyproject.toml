@@ -1,15 +1,26 @@
 [project]
 name = "personal-assistant-mcp"
 version = "0.1.0"
-description = "Add your description here"
+description = "Personal assistant MCP server: tasks, calendar and an Obsidian vault"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
     "mcp[cli]>=2.1.1",
+    "pydantic>=2.13.4",
+]
+
+[project.optional-dependencies]
+voice = [
+    "claude-agent-sdk>=0.2.151",
 ]
 
 [dependency-groups]
 dev = [
-    "pydantic>=2.13.4",
+    "anyio>=4.14.2",
+    "pytest>=9.1.1",
     "ruff>=0.16.5",
 ]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]

@@ -1,8 +1,9 @@
-from datetime import datetime
 from enum import Enum
 from uuid import uuid4
 
 from pydantic import BaseModel, Field
+
+from schemas.timeutil import Timestamp, now_utc
 
 
 class TaskStatus(str, Enum):
@@ -24,8 +25,8 @@ class Task(BaseModel):
     title: str
     notes: str | None = None
     status: TaskStatus = TaskStatus.pending
-    created_at: datetime = Field(default_factory=datetime.utcnow)
-    completed_at: datetime | None = None
+    created_at: Timestamp = Field(default_factory=now_utc)
+    completed_at: Timestamp | None = None
 
 
 class TaskUpdate(BaseModel):
