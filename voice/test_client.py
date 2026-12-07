@@ -8,6 +8,7 @@ sure?", the question comes here and you answer y/N in this terminal.
 """
 
 import sys
+from contextlib import AsyncExitStack
 from pathlib import Path
 
 import anyio
@@ -46,7 +47,7 @@ BLOCKED_TOOLS = [
 ]
 """A second fence behind `tools=[]`: nothing that could touch data/ directly."""
 
-DEFAULT_PROMPT = "What tasks do I have pending?"
+DEFAULT_PROMPT = "What tasks do I have pending?"  # read-only by default; pass a prompt to try a delete
 
 
 def build_options(
@@ -74,12 +75,27 @@ def server_params() -> StdioServerParameters:
     )
 
 
+def _first_line(error: BaseException) -> str:
+    """The innermost message of a (possibly grouped) exception, on one line."""
+    while isinstance(error, BaseExceptionGroup) and error.exceptions:
+        error = error.exceptions[0]
+    return (str(error) or type(error).__name__).splitlines()[0]
+
+
 async def main(prompt: str) -> None:
-    async with open_upstream(
-        server_params(), TerminalConfirmer(), timeout=CONFIRM_TIMEOUT_S
-    ) as upstream:
-        options = build_options(await build_passthrough(upstream))
-        async with ClaudeSDKClient(options=options) as client:
+    async with AsyncExitStack() as stack:
+        try:
+            upstream = await stack.enter_async_context(
+                open_upstream(
+                    server_params(), TerminalConfirmer(), timeout=CONFIRM_TIMEOUT_S
+                )
+            )
+            passthrough = await build_passthrough(upstream)
+        except Exception as error:  # noqa: BLE001 - any start-up failure gets one readable line
+            raise SystemExit(
+                f"Couldn't start the personal-assistant server: {_first_line(error)}"
+            ) from None
+        async with ClaudeSDKClient(options=build_options(passthrough)) as client:
             await client.query(prompt)
             async for message in client.receive_response():
                 print(message)

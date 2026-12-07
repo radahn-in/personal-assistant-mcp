@@ -13,11 +13,15 @@ is a fixed line chosen by this client.
 """
 
 import logging
+import os
+import select
+import sys
+import termios
+import unicodedata
 from collections.abc import Awaitable, Callable
 from typing import Any
 
 import anyio
-import anyio.to_thread
 from mcp_types import ElicitRequestFormParams, ElicitResult
 
 log = logging.getLogger(__name__)
@@ -51,12 +55,18 @@ def prompt_line_for(schema: dict[str, Any]) -> str:
     return PROMPT_LINES.get(title, DEFAULT_PROMPT_LINE)
 
 
+def _escape(char: str) -> str:
+    """Keep printable text (accents, emoji); make anything invisible visible."""
+    if char in '"\\':
+        return "\\" + char
+    if unicodedata.category(char).startswith("C"):  # controls, ESC, CR/LF, bidi
+        return char.encode("unicode_escape").decode("ascii")
+    return char
+
+
 def render_question(message: str, prompt_line: str) -> str:
     """Header, the server's message escaped on one quoted line, the fixed prompt."""
-    # unicode_escape turns backslashes, newlines, \r, ESC and other control
-    # characters into visible escapes, so nothing can start a new line or
-    # recolour the terminal.
-    quoted = message.encode("unicode_escape").decode("ascii").replace('"', '\\"')
+    quoted = "".join(_escape(c) for c in message)
     return "\n".join([HEADER, f'"{quoted}"', prompt_line])
 
 
@@ -65,15 +75,49 @@ def parse_answer(line: str | None) -> bool:
     return line is not None and line.strip().lower() in {"y", "yes"}
 
 
+LineReader = Callable[[], Awaitable[str | None]]
+"""Reads one line of the person's answer; `None` means end of input."""
+
+
+class StdinReader:
+    """Reads one line from a terminal (or pipe) fd, cancellably, without a thread.
+
+    A blocking `input()` in a worker thread can't be stopped: after a timeout
+    it lives on and swallows the person's answer to the *next* question. This
+    waits on the fd with the event loop instead, so a timeout or Ctrl-C simply
+    stops waiting. Anything typed before the question appears is thrown away,
+    so a stray or late "y" can't answer a new question. POSIX only.
+    """
+
+    def __init__(self, fd: int | None = None) -> None:
+        self._fd = sys.stdin.fileno() if fd is None else fd
+
+    def _discard_typed_ahead(self) -> None:
+        if os.isatty(self._fd):
+            termios.tcflush(self._fd, termios.TCIFLUSH)
+            return
+        while select.select([self._fd], [], [], 0)[0]:
+            if not os.read(self._fd, 4096):
+                return  # end of input: leave it for the read to report
+
+    async def __call__(self) -> str | None:
+        self._discard_typed_ahead()
+        await anyio.wait_readable(self._fd)
+        data = os.read(self._fd, 4096)
+        if not data:
+            return None
+        return data.decode(errors="replace").splitlines()[0] if data.strip() else ""
+
+
 class TerminalConfirmer:
     """Asks at the terminal, one question at a time."""
 
     def __init__(
         self,
-        read_line: Callable[[], str] = input,
+        read_line: LineReader | None = None,
         write: Callable[[str], None] = print,
     ) -> None:
-        self._read_line = read_line
+        self._read_line = read_line or StdinReader()
         self._write = write
         self._lock = anyio.Lock()
 
@@ -81,11 +125,7 @@ class TerminalConfirmer:
         async with self._lock:
             self._write(render_question(message, prompt_line))
             try:
-                # The read thread can outlive a timeout or cancellation; its
-                # answer is then dropped, because nobody awaits it any more.
-                line = await anyio.to_thread.run_sync(
-                    self._read_line, abandon_on_cancel=True
-                )
+                line = await self._read_line()
             except (EOFError, OSError):
                 return False
             return parse_answer(line)
@@ -111,7 +151,9 @@ def fail_closed(confirmer: Confirmer, timeout: float = 60.0) -> ElicitationFn:
         except Exception:
             log.exception("confirmation failed; treating it as no")
             return ElicitResult(action="cancel")
-        if scope.cancelled_caught:
+        # Check the clock, not just whether the wait was cut short: a
+        # confirmer that ignores cancellation must still not say yes late.
+        if scope.cancel_called or anyio.current_time() >= scope.deadline:
             return ElicitResult(action="cancel")
         if answer is True:
             return ElicitResult(action="accept", content={"confirm": True})

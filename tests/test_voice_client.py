@@ -7,8 +7,8 @@ import anyio
 import pytest
 from mcp.client.stdio import StdioServerParameters
 
-from tests.helpers import ScriptedConfirmer
-from voice.passthrough import SERVER_NAME, open_upstream
+import voice.test_client
+from voice.passthrough import SERVER_NAME
 from voice.test_client import CONFIRM_TIMEOUT_S, TOOL_TIMEOUT_MS, build_options
 
 pytestmark = pytest.mark.anyio
@@ -35,10 +35,15 @@ def test_tool_timeout_can_be_overridden():
     assert options.env["MCP_TOOL_TIMEOUT"] == "5000"
 
 
-async def test_build_passthrough_fails_fast_when_server_unreachable():
+async def test_unreachable_server_is_one_readable_line(monkeypatch):
+    monkeypatch.setattr(
+        voice.test_client,
+        "server_params",
+        lambda: StdioServerParameters(command="false"),
+    )
     with anyio.fail_after(10):
-        with pytest.raises(Exception):  # noqa: B017 - any failure, as long as it's fast
-            async with open_upstream(
-                StdioServerParameters(command="false"), ScriptedConfirmer()
-            ):
-                pass
+        with pytest.raises(SystemExit) as exit_info:
+            await voice.test_client.main("hello")
+    message = str(exit_info.value)
+    assert message.startswith("Couldn't start the personal-assistant server")
+    assert "\n" not in message

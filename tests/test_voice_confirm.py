@@ -1,10 +1,13 @@
 """Part 3: only a person at the voice client can say yes."""
 
+import os
+
 import anyio
 import pytest
 from mcp_types import ElicitRequestFormParams, ElicitRequestURLParams, ElicitResult
 
 from voice.confirm import (
+    StdinReader,
     TerminalConfirmer,
     fail_closed,
     is_confirm_form,
@@ -102,37 +105,115 @@ def test_display_escapes_hostile_title():
     assert lines[2] == DELETE_PROMPT
 
 
-@pytest.mark.parametrize("error", [EOFError, OSError])
-async def test_terminal_eof_and_error_are_no(error):
-    def read_line():
-        raise error
+def lines(*answers):
+    """An async line reader returning each answer in turn (None = end of input)."""
+    queue = list(answers)
 
-    confirmer = TerminalConfirmer(read_line=read_line, write=lambda _: None)
+    async def read_line():
+        answer = queue.pop(0)
+        if isinstance(answer, BaseException):
+            raise answer
+        return answer
+
+    return read_line
+
+
+@pytest.mark.parametrize("answer", [None, OSError("tty gone")])
+async def test_terminal_eof_and_error_are_no(answer):
+    confirmer = TerminalConfirmer(read_line=lines(answer), write=lambda _: None)
     assert await confirmer("Delete it?", DELETE_PROMPT) is False
 
 
 async def test_terminal_yes_and_shows_prompt_last():
     shown: list[str] = []
-    confirmer = TerminalConfirmer(read_line=lambda: "y", write=shown.append)
+    confirmer = TerminalConfirmer(read_line=lines("y"), write=shown.append)
     assert await confirmer("Delete it?", DELETE_PROMPT) is True
     assert "".join(shown).rstrip().endswith(DELETE_PROMPT)
 
 
-async def test_prompts_are_serialised():
+def test_display_keeps_readable_unicode_but_escapes_invisible_marks():
+    text = render_question('Delete the task "Café 📅 \u202eevil"?', DELETE_PROMPT)
+    assert "Café 📅" in text
+    assert "\u202e" not in text and "\\u202e" in text
+
+
+async def test_prompts_are_serialised_and_answered_independently():
     events: list[str] = []
-    import time
+    answers = ["y", "n"]
 
-    def read_line():
-        events.append("start")
-        time.sleep(0.1)
-        events.append("end")
-        return "n"
+    async def read_line():
+        events.append("read")
+        await anyio.sleep(0.05)
+        return answers.pop(0)
 
-    confirmer = TerminalConfirmer(read_line=read_line, write=lambda _: None)
+    def write(text):
+        events.append("ask " + text.split("\n")[1])
+
+    confirmer = TerminalConfirmer(read_line=read_line, write=write)
+    results: dict[str, bool] = {}
+
+    async def ask(name):
+        results[name] = await confirmer(name, DELETE_PROMPT)
+
     async with anyio.create_task_group() as tg:
-        tg.start_soon(confirmer, "one", DELETE_PROMPT)
-        tg.start_soon(confirmer, "two", DELETE_PROMPT)
-    assert events == ["start", "end", "start", "end"]
+        tg.start_soon(ask, "one")
+        await anyio.sleep(0.01)
+        tg.start_soon(ask, "two")
+    assert events == ['ask "one"', "read", 'ask "two"', "read"]
+    assert results == {"one": True, "two": False}
+
+
+# --- the real stdin reader, on a pipe -----------------------------------------
+
+
+@pytest.fixture
+def pipe():
+    r, w = os.pipe()
+    yield r, w
+    for fd in (r, w):
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+def ask_via(fd, timeout=0.2):
+    confirmer = TerminalConfirmer(read_line=StdinReader(fd), write=lambda _: None)
+    return lambda: fail_closed(confirmer, timeout=timeout)(None, form())
+
+
+async def test_stdin_reader_after_timeout_next_answer_goes_to_next_prompt(pipe):
+    r, w = pipe
+    ask = ask_via(r)
+    assert (await ask()).action == "cancel"  # nobody answered prompt one
+
+    async def type_later(text):
+        await anyio.sleep(0.05)
+        os.write(w, text)
+
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(type_later, b"n\n")
+        second = await ask()
+    assert second.action == "decline"  # the "n" reached prompt two, not a dead read
+
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(type_later, b"y\n")
+        third = await ask()
+    assert third.action == "accept"
+
+
+async def test_stdin_reader_ignores_typed_ahead_lines(pipe):
+    r, w = pipe
+    os.write(w, b"y\n")  # typed before the question was shown
+    assert (await ask_via(r)()).action == "cancel"
+
+
+async def test_stdin_reader_eof_is_no(pipe):
+    r, w = pipe
+    os.close(w)
+    confirmer = TerminalConfirmer(read_line=StdinReader(r), write=lambda _: None)
+    with anyio.fail_after(5):
+        assert await confirmer("Delete it?", DELETE_PROMPT) is False
 
 
 # --- fail_closed -------------------------------------------------------------
@@ -207,3 +288,16 @@ async def test_fail_closed_cancellation_propagates():
     await anyio.sleep(0.05)
     assert scope.cancelled_caught
     assert results == []
+
+
+async def test_fail_closed_late_true_after_timeout_is_no():
+    """A confirmer that ignores cancellation still can't say yes after the deadline."""
+
+    async def stubborn_yes(message, prompt_line):
+        with anyio.CancelScope(shield=True):
+            await anyio.sleep(0.3)
+        return True
+
+    with anyio.fail_after(5):
+        result = await fail_closed(stubborn_yes, timeout=0.1)(None, form())
+    assert result.action == "cancel"
