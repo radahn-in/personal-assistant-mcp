@@ -142,7 +142,9 @@ async def test_fail_closed_accepts_only_true():
     confirmer = Recorder(True)
     result = await fail_closed(confirmer)(None, form())
     assert result == ElicitResult(action="accept", content={"confirm": True})
-    assert confirmer.asked == [('Delete the task "Renew passport" (abc)?', DELETE_PROMPT)]
+    assert confirmer.asked == [
+        ('Delete the task "Renew passport" (abc)?', DELETE_PROMPT)
+    ]
 
 
 @pytest.mark.parametrize("answer", [False, "yes", 1, None])
@@ -168,7 +170,9 @@ async def test_fail_closed_on_timeout():
 
 async def test_fail_closed_unknown_form():
     confirmer = Recorder(True)
-    result = await fail_closed(confirmer)(None, form(schema=with_confirm(type="string")))
+    result = await fail_closed(confirmer)(
+        None, form(schema=with_confirm(type="string"))
+    )
     assert result.action == "decline"
     assert confirmer.asked == []
 

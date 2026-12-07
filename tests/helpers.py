@@ -39,3 +39,20 @@ async def call(client: Client, tool: str, **args):
     if result.is_error:
         return True, text
     return False, json.loads(text) if text else None
+
+
+class ScriptedConfirmer:
+    """Stands in for the person at the voice client's terminal prompt."""
+
+    def __init__(self, answer: object = True, block=None):
+        self.answer = answer
+        self.block = block  # an anyio.Event to wait on before answering
+        self.asked: list[tuple[str, str]] = []
+
+    async def __call__(self, message: str, prompt_line: str):
+        self.asked.append((message, prompt_line))
+        if self.block is not None:
+            await self.block.wait()
+        if isinstance(self.answer, BaseException):
+            raise self.answer
+        return self.answer
