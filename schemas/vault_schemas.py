@@ -1,5 +1,6 @@
-from datetime import datetime
 from pydantic import BaseModel, Field
+
+from schemas.timeutil import Timestamp, now_utc
 
 
 class NoteCreate(BaseModel):
@@ -22,9 +23,9 @@ class Note(BaseModel):
     status: str | None = None
     tags: list[str] = Field(default_factory=list)
     links: list[str] = Field(default_factory=list)
-    created_at: datetime = Field(default_factory=datetime.utcnow)
-    updated_at: datetime = Field(default_factory=datetime.utcnow)
-    archived_at: datetime | None = None
+    created_at: Timestamp = Field(default_factory=now_utc)
+    updated_at: Timestamp = Field(default_factory=now_utc)
+    archived_at: Timestamp | None = None
 
 
 class NoteUpdate(BaseModel):

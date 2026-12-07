@@ -1,5 +1,5 @@
 import json
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 
 LOG_PATH = Path(__file__).resolve().parent.parent / "data" / "audit_log.jsonl"
@@ -10,7 +10,7 @@ def log_action(
 ) -> None:
     """Append one audit entry. Never raises - loggin failures shouldnt break the tool call"""
     entry = {
-        "timestamp": datetime.utcnow().isoformat(),
+        "timestamp": datetime.now(UTC).isoformat(),
         "action": action,
         "tool": tool,
         "payload": payload,
@@ -21,7 +21,7 @@ def log_action(
         LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
         with LOG_PATH.open("a") as f:
             f.write(json.dumps(entry) + "\n")
-    except Exception:
+    except Exception:  # noqa: BLE001, S110 - logging must never break a tool call
         pass
 
 

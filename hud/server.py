@@ -1,8 +1,8 @@
 import json
-from datetime import datetime
+import re
+from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
-import re
 
 ROOT = Path(__file__).resolve().parent.parent
 DATA = ROOT / "data"
@@ -49,7 +49,7 @@ class Handler(BaseHTTPRequestHandler):
                     "tasks": tasks,
                     "events": events,
                     "log": log,
-                    "server_time": datetime.utcnow().isoformat(),
+                    "server_time": datetime.now(UTC).isoformat(),
                 }
             )
             return
