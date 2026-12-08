@@ -90,7 +90,11 @@ class OriginGuard:
         origin = headers.get(b"origin", b"").decode("latin-1")
         method = scope["method"]
         if host == REDIRECT_HOST and method == "GET":
-            response = RedirectResponse(_canonical_url(scope), status_code=308)
+            url = _canonical_url(scope)
+            if url is None:
+                response = _forbidden()
+            else:
+                response = RedirectResponse(url, status_code=308)
         elif host != CANONICAL_HOST or (method != "GET" and origin != ORIGIN):
             response = _forbidden()
         else:
@@ -99,8 +103,16 @@ class OriginGuard:
         await response(scope, receive, send)
 
 
-def _canonical_url(scope: Scope) -> str:
+def _canonical_url(scope: Scope) -> str | None:
+    """The same path and query on `ORIGIN`; None unless the target is a plain path.
+
+    The server accepts any request target, so `@evil.example/` or
+    `//evil.example/` must never be glued onto the origin: that would make the
+    Location name another host.
+    """
     path = scope.get("raw_path") or scope["path"].encode()
+    if not path.startswith(b"/") or path.startswith(b"//"):
+        return None
     url = ORIGIN + path.decode("latin-1")
     if scope["query_string"]:
         url += "?" + scope["query_string"].decode("latin-1")

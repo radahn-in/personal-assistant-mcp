@@ -105,6 +105,37 @@ def test_ip_get_redirect_without_query():
     assert response.headers["location"] == "http://localhost:8420/"
 
 
+@pytest.mark.parametrize(
+    "target",
+    [b"@evil.example/", b"//evil.example/", b"http://evil.example/", b"evil.example"],
+)
+def test_ip_get_with_odd_target_never_redirects(target):
+    """A request target that isn't a plain path can't steer the Location."""
+    sent = []
+
+    async def app(scope, receive, send):  # pragma: no cover - must not be reached
+        raise AssertionError("the guard let it through")
+
+    async def receive():
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def send(message):
+        sent.append(message)
+
+    scope = {
+        "type": "http",
+        "method": "GET",
+        "path": target.decode(),
+        "raw_path": target,
+        "query_string": b"",
+        "headers": [(b"host", b"127.0.0.1:8420")],
+    }
+    anyio.run(service.OriginGuard(app), scope, receive, send)
+    start = sent[0]
+    assert start["status"] == 403
+    assert not any(name == b"location" for name, _ in start["headers"])
+
+
 @pytest.mark.parametrize("path", ["/api/voice/turn", "/api/voice/reset"])
 def test_ip_post_403(path):
     with serving() as (client, _, open_fake):
