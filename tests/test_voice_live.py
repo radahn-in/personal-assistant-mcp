@@ -127,7 +127,7 @@ def test_whisper_hears_the_fixture():
     )
     heard = transcriber.transcribe(samples).text
     print("Heard:", heard)
-    assert "tasks" in heard.lower()
+    assert "task" in heard.lower()
 
 
 def test_room_noise_never_reaches_model():

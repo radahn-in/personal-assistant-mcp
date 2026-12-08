@@ -6,6 +6,7 @@ import pytest
 from tests.helpers import tone, wav
 from voice.stt import (
     Transcript,
+    WhisperTranscriber,
     clip_problem,
     decode_wav,
     load_transcriber,
@@ -72,6 +73,9 @@ class Fake:
             raise self.fail
         return Transcript("ok", (0.0,))
 
+    def warm_up(self):
+        self.transcribe(None)
+
 
 def test_gpu_load_failure_falls_back_to_cpu():
     cpu, warnings = Fake(), []
@@ -124,3 +128,37 @@ def test_forced_devices():
 
     with pytest.raises(RuntimeError):
         load_transcriber("cuda", load_gpu=broken, load_cpu=lambda: cpu)
+
+
+class SilenceSkippingModel:
+    """Like faster-whisper on a GPU without cuBLAS: the VAD drops silence before
+    the encoder runs, so only a call with the VAD off reaches the missing library.
+    Segments are lazy, as in faster-whisper: the error surfaces on iteration."""
+
+    def __init__(self):
+        self.calls = []
+
+    def transcribe(self, samples, **options):
+        self.calls.append(options)
+
+        def segments():
+            if not options.get("vad_filter"):
+                raise RuntimeError(
+                    "Library libcublas.so.12 is not found or cannot be loaded"
+                )
+            yield from ()
+
+        return segments(), None
+
+
+def test_warmup_runs_the_encoder_so_a_missing_cuda_library_falls_back():
+    model, cpu, warnings = SilenceSkippingModel(), Fake(), []
+    got = load_transcriber(
+        load_gpu=lambda: WhisperTranscriber(model, "cuda", "large-v3-turbo"),
+        load_cpu=lambda: cpu,
+        warn=warnings.append,
+    )
+    assert got is cpu
+    assert model.calls and model.calls[0].get("vad_filter") is False
+    assert warnings[0].startswith("GPU speech-to-text unavailable (")
+    assert "libcublas" in warnings[0]

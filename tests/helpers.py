@@ -120,6 +120,9 @@ class FakeTranscriber:
         self.calls += 1
         return self.transcript
 
+    def warm_up(self):
+        pass
+
 
 class FakeAssistant:
     """Stands in for the Claude conversation.

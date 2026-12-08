@@ -85,6 +85,10 @@ class Transcriber(Protocol):
         """Blocking; callers run it in a thread."""
         ...
 
+    def warm_up(self) -> None:
+        """Run the model once so a broken GPU setup fails now, not on the first turn."""
+        ...
+
 
 class WhisperTranscriber:
     """Wraps a `faster_whisper.WhisperModel`."""
@@ -106,6 +110,17 @@ class WhisperTranscriber:
             "".join(s.text for s in segments).strip(),
             tuple(s.no_speech_prob for s in segments),
         )
+
+    def warm_up(self) -> None:
+        # The VAD drops silence before the encoder runs, so a warm-up with it on
+        # never touches cuBLAS/cuDNN. Turn it off and drain the lazy segments.
+        segments, _info = self._model.transcribe(
+            numpy.zeros(SAMPLE_RATE, numpy.float32),
+            language="en",
+            vad_filter=False,
+            condition_on_previous_text=False,
+        )
+        list(segments)
 
 
 _announced = False
@@ -150,11 +165,11 @@ def load_transcriber(
         return load_cpu()
     if device == "cuda":
         gpu = load_gpu()
-        gpu.transcribe(numpy.zeros(SAMPLE_RATE, numpy.float32))
+        gpu.warm_up()
         return gpu
     try:
         gpu = load_gpu()
-        gpu.transcribe(numpy.zeros(SAMPLE_RATE, numpy.float32))
+        gpu.warm_up()
         return gpu
     except Exception as e:  # noqa: BLE001 - any GPU failure means use the CPU
         reason = " ".join(str(e).split()) or type(e).__name__
