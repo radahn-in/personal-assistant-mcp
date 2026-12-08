@@ -455,6 +455,29 @@
         return toLocalDateStr(new Date(iso)) === dateStr;
       }
 
+      // Titles, log details and reasons come from the server and, through it,
+      // from the model. This page can send commands, so build rows with
+      // textContent only: a title like <img onerror=...> must stay plain text.
+      function makeRow(title, titleClasses, meta) {
+        const row = document.createElement("div");
+        row.className = "row";
+        const titleEl = document.createElement("div");
+        titleEl.classList.add("row-title", ...titleClasses);
+        titleEl.textContent = title;
+        const metaEl = document.createElement("div");
+        metaEl.className = "row-meta";
+        metaEl.textContent = meta;
+        row.append(titleEl, metaEl);
+        return row;
+      }
+
+      function showEmpty(el, message) {
+        const empty = document.createElement("div");
+        empty.className = "empty";
+        empty.textContent = message;
+        el.appendChild(empty);
+      }
+
       let selectedDate = todayISO();
       let lastState = null;
       function render(state) {
@@ -467,16 +490,17 @@
         );
         tasksEl.innerHTML = "";
         if (tasksOnDate.length === 0) {
-          tasksEl.innerHTML = '<div class="empty">no tasks for this date</div>';
+          showEmpty(tasksEl, "no tasks for this date");
         } else {
           tasksOnDate.forEach((t) => {
-            const row = document.createElement("div");
-            row.className = "row";
-            row.innerHTML = `
-        <div class="row-title ${t.status === "done" ? "status-done" : "status-pending"}">${t.title}</div>
-        <div class="row-meta">${t.status} · ${fmtTime(t.status === "done" ? t.completed_at : t.created_at)}</div>
-      `;
-            tasksEl.appendChild(row);
+            const done = t.status === "done";
+            tasksEl.appendChild(
+              makeRow(
+                t.title,
+                [done ? "status-done" : "status-pending"],
+                `${t.status} · ${fmtTime(done ? t.completed_at : t.created_at)}`,
+              ),
+            );
           });
         }
 
@@ -486,16 +510,10 @@
           .sort((a, b) => new Date(a.start) - new Date(b.start));
         eventsEl.innerHTML = "";
         if (eventsOnDate.length === 0) {
-          eventsEl.innerHTML = '<div class="empty">no events for this date</div>';
+          showEmpty(eventsEl, "no events for this date");
         } else {
           eventsOnDate.forEach((e) => {
-            const row = document.createElement("div");
-            row.className = "row";
-            row.innerHTML = `
-        <div class="row-title">${e.title}</div>
-        <div class="row-meta">${fmtTime(e.start)} → ${fmtTime(e.end)}</div>
-      `;
-            eventsEl.appendChild(row);
+            eventsEl.appendChild(makeRow(e.title, [], `${fmtTime(e.start)} → ${fmtTime(e.end)}`));
           });
         }
 
@@ -503,7 +521,7 @@
         const logOnDate = state.log.filter((entry) => sameDate(entry.timestamp, selectedDate));
         logEl.innerHTML = "";
         if (logOnDate.length === 0) {
-          logEl.innerHTML = '<div class="empty">no activity for this date</div>';
+          showEmpty(logEl, "no activity for this date");
         } else {
           logOnDate.forEach((entry) => {
             const cls =
@@ -512,13 +530,14 @@
                 : entry.result === "blocked"
                   ? "log-blocked"
                   : "log-error";
-            const row = document.createElement("div");
-            row.className = "row";
-            row.innerHTML = `
-        <div class="row-title ${cls}">${entry.action} · ${entry.tool}</div>
-        <div class="row-meta">${entry.result}${entry.details?.reason ? " — " + entry.details.reason : ""} · ${fmtTime(entry.timestamp)}</div>
-      `;
-            logEl.appendChild(row);
+            const reason = entry.details?.reason ? " — " + entry.details.reason : "";
+            logEl.appendChild(
+              makeRow(
+                `${entry.action} · ${entry.tool}`,
+                [cls],
+                `${entry.result}${reason} · ${fmtTime(entry.timestamp)}`,
+              ),
+            );
           });
         }
       }

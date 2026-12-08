@@ -37,3 +37,14 @@ def test_page_has_fixed_phrases():
 
 def test_page_uses_only_local_voices():
     assert "localService" in voice_panel_script(page_html())
+
+
+def test_page_never_parses_data_as_html():
+    """Task and event titles, log details and replies come from the model. The
+    page can send commands, so text from the server must never be parsed as
+    HTML anywhere on it: no innerHTML except clearing, no other HTML sinks."""
+    html = PAGE.read_text()
+    assigned = re.findall(r"\.innerHTML\s*=\s*([^;]+);", html)
+    assert all(value.strip() == '""' for value in assigned), assigned
+    for sink in ("outerHTML", "insertAdjacentHTML", "document.write", "DOMParser"):
+        assert sink not in html, sink
