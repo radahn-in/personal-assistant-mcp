@@ -131,6 +131,31 @@ class TerminalConfirmer:
             return parse_answer(line)
 
 
+class AnnouncingConfirmer:
+    """Wraps a `Confirmer` so others can see a question is waiting.
+
+    `on_ask(message)` runs before the question, `on_done()` after it however
+    it ended. The answer is the inner confirmer's, untouched.
+    """
+
+    def __init__(
+        self,
+        inner: Confirmer,
+        on_ask: Callable[[str], None],
+        on_done: Callable[[], None],
+    ) -> None:
+        self._inner = inner
+        self._on_ask = on_ask
+        self._on_done = on_done
+
+    async def __call__(self, message: str, prompt_line: str) -> bool:
+        self._on_ask(message)
+        try:
+            return await self._inner(message, prompt_line)
+        finally:
+            self._on_done()
+
+
 ElicitationFn = Callable[[Any, Any], Awaitable[ElicitResult]]
 
 

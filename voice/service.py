@@ -1,0 +1,269 @@
+"""Part 4: the voice HUD service on http://localhost:8420.
+
+    VOICE_STT_DEVICE=cpu uv run python -m voice.service   # or cuda / auto
+
+Serves the HUD page and its JSON endpoints, plus the voice endpoints that hand
+turns to the `VoiceSession`. Only the HUD page opened on this machine may start
+a turn: every request passes a Host/Origin guard first (see `OriginGuard`).
+
+Nothing at module level may load CTranslate2: `main()` may still re-exec the
+process to put the CUDA libraries on LD_LIBRARY_PATH.
+"""
+
+import json
+import logging
+import math
+import os
+import sys
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager, suppress
+
+import anyio
+import uvicorn
+from claude_agent_sdk import ClaudeAgentOptions, McpSdkServerConfig
+from starlette.applications import Starlette
+from starlette.requests import Request
+from starlette.responses import (
+    FileResponse,
+    JSONResponse,
+    PlainTextResponse,
+    RedirectResponse,
+)
+from starlette.routing import Route
+from starlette.types import ASGIApp, Receive, Scope, Send
+
+from hud.server import _build_graph, state_payload
+from voice.confirm import AnnouncingConfirmer, TerminalConfirmer
+from voice.libpath import ensure_lib_path
+from voice.passthrough import build_passthrough, open_upstream
+from voice.stt import load_transcriber
+from voice.test_client import CONFIRM_TIMEOUT_S, REPO_ROOT, build_options, server_params
+from voice.turns import TurnResult, VoiceSession, open_sdk_assistant
+
+log = logging.getLogger(__name__)
+
+HOST = "127.0.0.1"
+PORT = 8420
+ORIGIN = "http://localhost:8420"
+CANONICAL_HOST = "localhost:8420"
+REDIRECT_HOST = "127.0.0.1:8420"
+
+UPSTREAM_START_TIMEOUT_S = 60  # server.py plus its tools must be up by then
+UVICORN_KWARGS = {
+    "host": HOST,
+    "port": PORT,
+    # The page polls status twice a second while a delete waits; access lines
+    # would scroll the terminal's [y/N] question away.
+    "access_log": False,
+    "log_level": "warning",
+}
+
+HUD_PAGE = REPO_ROOT / "hud" / "index.html"
+
+SPOKEN_REPLY_PROMPT = (
+    "You are a personal assistant answering by voice: every reply is read "
+    "aloud. Answer in a few short, plain sentences. Don't use markdown, "
+    "headings, bullet points, tables or code. Never read out lists of IDs; "
+    "refer to tasks, events and notes by their names or titles instead."
+)
+
+
+def build_voice_options(passthrough: McpSdkServerConfig) -> ClaudeAgentOptions:
+    """The test client's locked-down options, told that replies are spoken."""
+    options = build_options(passthrough)
+    options.system_prompt = SPOKEN_REPLY_PROMPT
+    return options
+
+
+# --- the guard ----------------------------------------------------------------
+
+
+class OriginGuard:
+    """Refuse anything that isn't the HUD page on this machine.
+
+    - Host must be `localhost:8420` (or `127.0.0.1:8420`, see below), which
+      stops DNS rebinding: another site's name never reaches the routes.
+    - A GET to `127.0.0.1:8420` is redirected to `localhost:8420`, so there is
+      one page origin; anything else sent there is refused.
+    - Anything but GET must come from that origin, so another page can't make
+      the browser start a turn. A missing Origin is refused too.
+    """
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        headers = dict(scope["headers"])
+        host = headers.get(b"host", b"").decode("latin-1")
+        origin = headers.get(b"origin", b"").decode("latin-1")
+        method = scope["method"]
+        if host == REDIRECT_HOST and method == "GET":
+            url = _canonical_url(scope)
+            if url is None:
+                response = _forbidden()
+            else:
+                response = RedirectResponse(url, status_code=308)
+        elif host != CANONICAL_HOST or (method != "GET" and origin != ORIGIN):
+            response = _forbidden()
+        else:
+            await self.app(scope, receive, send)
+            return
+        await response(scope, receive, send)
+
+
+def _canonical_url(scope: Scope) -> str | None:
+    """The same path and query on `ORIGIN`; None unless the target is a plain path.
+
+    The server accepts any request target, so `@evil.example/` or
+    `//evil.example/` must never be glued onto the origin: that would make the
+    Location name another host.
+    """
+    path = scope.get("raw_path") or scope["path"].encode()
+    if not path.startswith(b"/") or path.startswith(b"//"):
+        return None
+    url = ORIGIN + path.decode("latin-1")
+    if scope["query_string"]:
+        url += "?" + scope["query_string"].decode("latin-1")
+    return url
+
+
+def _forbidden() -> PlainTextResponse:
+    return PlainTextResponse("forbidden", status_code=403)
+
+
+# --- routes -------------------------------------------------------------------
+
+
+def _turn_response(result: TurnResult) -> JSONResponse:
+    return JSONResponse(
+        result.to_json(), status_code=409 if result.outcome == "busy" else 200
+    )
+
+
+def _media_type(request: Request) -> str:
+    return request.headers.get("content-type", "").split(";")[0].strip().lower()
+
+
+def _routes(session: VoiceSession) -> list[Route]:
+    def page(request: Request) -> FileResponse:
+        return FileResponse(HUD_PAGE, media_type="text/html")
+
+    def state(request: Request) -> JSONResponse:
+        return JSONResponse(state_payload())
+
+    def graph(request: Request) -> JSONResponse:
+        return JSONResponse(_build_graph())
+
+    def status(request: Request) -> JSONResponse:
+        return JSONResponse(session.status())
+
+    async def turn(request: Request) -> JSONResponse | PlainTextResponse:
+        media_type = _media_type(request)
+        if media_type == "audio/wav":
+            return _turn_response(await session.submit_audio(await request.body()))
+        if media_type != "application/json":
+            return PlainTextResponse("send audio/wav or application/json", 415)
+        try:
+            text = json.loads(await request.body())["text"]
+        except (ValueError, TypeError, KeyError):
+            text = None
+        if not isinstance(text, str):
+            return PlainTextResponse('expected {"text": "..."}', 400)
+        return _turn_response(await session.submit_text(text))
+
+    async def reset(request: Request) -> JSONResponse:
+        ok = await session.reset()
+        return JSONResponse({"ok": ok}, status_code=200 if ok else 409)
+
+    return [
+        Route("/", page),
+        Route("/api/state", state),
+        Route("/api/graph", graph),
+        Route("/api/voice/status", status),
+        Route("/api/voice/turn", turn, methods=["POST"]),
+        Route("/api/voice/reset", reset, methods=["POST"]),
+    ]
+
+
+# --- the app ------------------------------------------------------------------
+
+
+class _WorkerGone(Exception):
+    pass
+
+
+@asynccontextmanager
+async def _worker_gone() -> AsyncIterator[None]:
+    raise _WorkerGone
+    yield  # pragma: no cover - makes this a generator
+
+
+async def _keep_serving(session: VoiceSession, worker: Callable[[], Awaitable[None]]):
+    """Run the worker; if it stops, log why and leave the HTTP side up."""
+    try:
+        await worker()
+    except Exception:
+        log.exception("voice worker stopped; the HUD stays up, turns will fail")
+    else:
+        log.error("voice worker stopped; the HUD stays up, turns will fail")
+    # A worker that failed before `session.run` (say server.py didn't start)
+    # never marked the session stopped. Running it with an opener that fails
+    # does, so turns get "voice service stopped" instead of waiting forever.
+    with suppress(_WorkerGone):
+        await session.run(_worker_gone)
+
+
+def create_app(
+    session: VoiceSession, worker: Callable[[], Awaitable[None]]
+) -> Starlette:
+    @asynccontextmanager
+    async def lifespan(app: Starlette) -> AsyncIterator[None]:
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(_keep_serving, session, worker)
+            yield
+            tg.cancel_scope.cancel()
+
+    app = Starlette(routes=_routes(session), lifespan=lifespan)
+    app.add_middleware(OriginGuard)
+    return app
+
+
+async def real_worker(session: VoiceSession) -> None:
+    """Connect to server.py, then hold one Claude conversation for the session."""
+    confirmer = AnnouncingConfirmer(
+        TerminalConfirmer(), session.on_confirm_ask, session.on_confirm_done
+    )
+    # The deadline covers start-up only; it is lifted once the session runs.
+    with anyio.CancelScope(
+        deadline=anyio.current_time() + UPSTREAM_START_TIMEOUT_S
+    ) as startup:
+        async with open_upstream(
+            server_params(), confirmer, timeout=CONFIRM_TIMEOUT_S
+        ) as upstream:
+            passthrough = await build_passthrough(upstream)
+            startup.deadline = math.inf
+            await session.run(
+                lambda: open_sdk_assistant(build_voice_options(passthrough))
+            )
+    if startup.cancelled_caught:
+        raise TimeoutError(
+            f"server.py did not start within {UPSTREAM_START_TIMEOUT_S} s"
+        )
+
+
+def main() -> None:
+    # Under `python -m`, argv[0] is this file's path; re-exec as a module.
+    ensure_lib_path(["-m", "voice.service", *sys.argv[1:]])
+    session = VoiceSession(load_transcriber(os.environ.get("VOICE_STT_DEVICE", "auto")))
+    # After loading: Hugging Face logs through its own handler during the load.
+    logging.basicConfig(format="%(levelname)s %(name)s: %(message)s")
+    app = create_app(session, lambda: real_worker(session))
+    print(f"Voice HUD at {ORIGIN}")
+    uvicorn.run(app, **UVICORN_KWARGS)
+
+
+if __name__ == "__main__":
+    main()

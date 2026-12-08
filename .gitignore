@@ -9,3 +9,6 @@ wheels/
 # Virtual environments
 .venv
 data/
+
+# Live-test voice recordings: personal, kept on this machine only
+tests/fixtures/*.wav

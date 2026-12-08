@@ -76,9 +76,12 @@ def build_options(
 
 
 def server_params() -> StdioServerParameters:
+    # This Python, not `uv run`: we already run in the project's environment,
+    # and `uv run` may resolve or install first, inside the start-up limit.
     return StdioServerParameters(
-        command="uv",
-        args=["run", "--directory", str(REPO_ROOT), "python", "server.py"],
+        command=sys.executable,
+        args=[str(REPO_ROOT / "server.py")],
+        cwd=REPO_ROOT,
     )
 
 

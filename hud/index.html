@@ -45,7 +45,7 @@
       .grid {
         display: grid;
         grid-template-columns: 1fr 1fr;
-        grid-template-rows: auto 1fr;
+        grid-template-rows: auto auto 1fr;
         gap: 16px;
         height: calc(100vh - 100px);
       }
@@ -151,6 +151,118 @@
         stroke: var(--danger);
         stroke-dasharray: 4 2;
       }
+
+      #voice-panel {
+        grid-column: 1 / 3;
+        max-height: 420px;
+        display: flex;
+        flex-direction: column;
+      }
+
+      .voice-button {
+        background: var(--panel);
+        color: var(--accent);
+        border: 2px solid var(--border);
+        border-radius: 4px;
+        padding: 4px 10px;
+        font-family: inherit;
+        font-size: 13px;
+        cursor: pointer;
+      }
+
+      .voice-button:disabled {
+        color: var(--dim);
+        cursor: default;
+      }
+
+      .voice-button.pressed {
+        background: var(--accent);
+        color: var(--bg);
+      }
+
+      .voice-row {
+        display: flex;
+        align-items: center;
+        gap: 12px;
+        margin-bottom: 8px;
+      }
+
+      .voice-hint {
+        color: var(--dim);
+        font-size: 12px;
+      }
+
+      #voice-text {
+        flex: 1;
+        background: var(--bg);
+        color: var(--text);
+        border: 2px solid var(--border);
+        border-radius: 4px;
+        padding: 4px 8px;
+        font-family: inherit;
+        font-size: 13px;
+      }
+
+      #voice-status {
+        color: var(--dim);
+        font-size: 12px;
+      }
+
+      #voice-question {
+        color: var(--warn);
+        font-size: 12px;
+        white-space: pre-wrap;
+      }
+
+      #voice-note {
+        color: var(--dim);
+        font-size: 11px;
+        font-style: italic;
+      }
+
+      #voice-log {
+        flex: 1;
+        overflow-y: auto;
+        border-top: 1px solid var(--border);
+        padding-top: 4px;
+        min-height: 60px;
+      }
+
+      .voice-entry {
+        padding: 3px 0;
+        font-size: 13px;
+        white-space: pre-wrap;
+      }
+
+      .voice-you {
+        color: var(--text);
+      }
+
+      .voice-jarvis {
+        color: var(--accent);
+      }
+
+      .voice-dimmed {
+        color: var(--dim);
+      }
+
+      .voice-error {
+        color: var(--danger);
+      }
+
+      .voice-divider {
+        border-top: 1px dashed var(--dim);
+        margin: 6px 0;
+        color: var(--dim);
+        font-size: 11px;
+        text-align: center;
+      }
+
+      .voice-footer {
+        display: flex;
+        justify-content: flex-end;
+        margin-top: 8px;
+      }
     </style>
   </head>
 
@@ -190,6 +302,29 @@
     </div>
 
     <div class="grid">
+      <div class="panel" id="voice-panel">
+        <div class="panel-title">Voice</div>
+        <div class="voice-row">
+          <button type="button" class="voice-button" id="voice-hold">Hold to talk</button>
+          <span class="voice-hint">(Space)</span>
+          <label class="voice-hint">
+            Continuous: <input type="checkbox" id="voice-continuous" />
+          </label>
+        </div>
+        <div class="voice-row">
+          <span id="voice-status">status: connecting...</span>
+        </div>
+        <div id="voice-question"></div>
+        <form class="voice-row" id="voice-form" autocomplete="off">
+          <input type="text" id="voice-text" placeholder="type instead..." />
+          <button type="submit" class="voice-button" id="voice-send">Send</button>
+        </form>
+        <div id="voice-note"></div>
+        <div id="voice-log"></div>
+        <div class="voice-footer">
+          <button type="button" class="voice-button" id="voice-reset">New conversation</button>
+        </div>
+      </div>
       <div class="panel">
         <div class="panel-title">Tasks</div>
         <div id="tasks"></div>
@@ -320,6 +455,29 @@
         return toLocalDateStr(new Date(iso)) === dateStr;
       }
 
+      // Titles, log details and reasons come from the server and, through it,
+      // from the model. This page can send commands, so build rows with
+      // textContent only: a title like <img onerror=...> must stay plain text.
+      function makeRow(title, titleClasses, meta) {
+        const row = document.createElement("div");
+        row.className = "row";
+        const titleEl = document.createElement("div");
+        titleEl.classList.add("row-title", ...titleClasses);
+        titleEl.textContent = title;
+        const metaEl = document.createElement("div");
+        metaEl.className = "row-meta";
+        metaEl.textContent = meta;
+        row.append(titleEl, metaEl);
+        return row;
+      }
+
+      function showEmpty(el, message) {
+        const empty = document.createElement("div");
+        empty.className = "empty";
+        empty.textContent = message;
+        el.appendChild(empty);
+      }
+
       let selectedDate = todayISO();
       let lastState = null;
       function render(state) {
@@ -332,16 +490,17 @@
         );
         tasksEl.innerHTML = "";
         if (tasksOnDate.length === 0) {
-          tasksEl.innerHTML = '<div class="empty">no tasks for this date</div>';
+          showEmpty(tasksEl, "no tasks for this date");
         } else {
           tasksOnDate.forEach((t) => {
-            const row = document.createElement("div");
-            row.className = "row";
-            row.innerHTML = `
-        <div class="row-title ${t.status === "done" ? "status-done" : "status-pending"}">${t.title}</div>
-        <div class="row-meta">${t.status} · ${fmtTime(t.status === "done" ? t.completed_at : t.created_at)}</div>
-      `;
-            tasksEl.appendChild(row);
+            const done = t.status === "done";
+            tasksEl.appendChild(
+              makeRow(
+                t.title,
+                [done ? "status-done" : "status-pending"],
+                `${t.status} · ${fmtTime(done ? t.completed_at : t.created_at)}`,
+              ),
+            );
           });
         }
 
@@ -351,16 +510,10 @@
           .sort((a, b) => new Date(a.start) - new Date(b.start));
         eventsEl.innerHTML = "";
         if (eventsOnDate.length === 0) {
-          eventsEl.innerHTML = '<div class="empty">no events for this date</div>';
+          showEmpty(eventsEl, "no events for this date");
         } else {
           eventsOnDate.forEach((e) => {
-            const row = document.createElement("div");
-            row.className = "row";
-            row.innerHTML = `
-        <div class="row-title">${e.title}</div>
-        <div class="row-meta">${fmtTime(e.start)} → ${fmtTime(e.end)}</div>
-      `;
-            eventsEl.appendChild(row);
+            eventsEl.appendChild(makeRow(e.title, [], `${fmtTime(e.start)} → ${fmtTime(e.end)}`));
           });
         }
 
@@ -368,7 +521,7 @@
         const logOnDate = state.log.filter((entry) => sameDate(entry.timestamp, selectedDate));
         logEl.innerHTML = "";
         if (logOnDate.length === 0) {
-          logEl.innerHTML = '<div class="empty">no activity for this date</div>';
+          showEmpty(logEl, "no activity for this date");
         } else {
           logOnDate.forEach((entry) => {
             const cls =
@@ -377,13 +530,14 @@
                 : entry.result === "blocked"
                   ? "log-blocked"
                   : "log-error";
-            const row = document.createElement("div");
-            row.className = "row";
-            row.innerHTML = `
-        <div class="row-title ${cls}">${entry.action} · ${entry.tool}</div>
-        <div class="row-meta">${entry.result}${entry.details?.reason ? " — " + entry.details.reason : ""} · ${fmtTime(entry.timestamp)}</div>
-      `;
-            logEl.appendChild(row);
+            const reason = entry.details?.reason ? " — " + entry.details.reason : "";
+            logEl.appendChild(
+              makeRow(
+                `${entry.action} · ${entry.tool}`,
+                [cls],
+                `${entry.result}${reason} · ${fmtTime(entry.timestamp)}`,
+              ),
+            );
           });
         }
       }
@@ -410,6 +564,685 @@
 
       poll();
       setInterval(poll, 5000);
+    </script>
+    <script id="voice-panel">
+      // The voice panel. Talks to voice/service.py on this same origin.
+      // Model-written text (heard, replies, the confirmation question) only
+      // ever goes into the page through textContent.
+      (() => {
+        // --- settings ---------------------------------------------------------
+        const TARGET_RATE = 16000; // Hz: what the service's Whisper expects
+        const FRAME_MS = 20; // the worklet hands over audio in frames this long
+        const LEVEL_THRESHOLD = 0.02; // RMS above this counts as speech
+        const MIN_SPEECH_MS = 300; // continuous: speech this long starts a clip
+        const SILENCE_MS = 750; // continuous: silence this long ends it
+        const PREROLL_MS = 300; // continuous: audio kept from before the start
+        const MAX_CLIP_MS = 30000; // a clip is sent once it gets this long
+        const STATUS_POLL_MS = 500; // status poll while a turn is out
+        const RESUME_MAX_FAILED_POLLS = 20; // ~10 s of failed polls after a reload: give up and unlock
+        const SPEECH_CHECK_MS = 250; // backstop for a missing utterance onend
+        const SPEECH_EMPTY_CHECKS = 3; // consecutive empty-queue checks before it counts
+
+        const CONFIRM_PHRASE = "I need your OK in the terminal";
+        const RESET_PHRASE = "I lost the thread and started a new conversation";
+        const NO_VOICE_NOTE = "No local voice found; replies are shown, not spoken";
+        const NOT_RUNNING = "Voice service not running (python -m voice.service)";
+        const FINISH_FIRST = "finish this turn first";
+        // Reasons from voice/turns.py and the phrase spoken for each.
+        const ERROR_PHRASES = {
+          "usage limit reached": "I couldn't reach Claude: usage limit reached",
+          "something went wrong; details in the terminal":
+            "I couldn't reach Claude: something went wrong; details in the terminal",
+        };
+        const STATE_LABELS = {
+          transcribing: "transcribing...",
+          thinking: "thinking...",
+          awaiting_confirmation: "waiting for your OK in the terminal",
+        };
+
+        const holdBtn = document.getElementById("voice-hold");
+        const continuousBox = document.getElementById("voice-continuous");
+        const statusEl = document.getElementById("voice-status");
+        const questionEl = document.getElementById("voice-question");
+        const form = document.getElementById("voice-form");
+        const textBox = document.getElementById("voice-text");
+        const sendBtn = document.getElementById("voice-send");
+        const noteEl = document.getElementById("voice-note");
+        const logEl = document.getElementById("voice-log");
+        const resetBtn = document.getElementById("voice-reset");
+
+        // --- pure audio helpers -----------------------------------------------
+
+        function concatFrames(frames) {
+          let length = 0;
+          for (const f of frames) length += f.length;
+          const out = new Float32Array(length);
+          let offset = 0;
+          for (const f of frames) {
+            out.set(f, offset);
+            offset += f.length;
+          }
+          return out;
+        }
+
+        // Downsample by averaging each output sample's window of input
+        // samples (a box filter, which also keeps aliasing down).
+        function resample(samples, fromRate, toRate) {
+          if (fromRate === toRate) return Float32Array.from(samples);
+          const ratio = fromRate / toRate;
+          const outLength = Math.floor(samples.length / ratio);
+          const out = new Float32Array(outLength);
+          for (let i = 0; i < outLength; i++) {
+            const start = Math.floor(i * ratio);
+            const end = Math.max(start + 1, Math.min(samples.length, Math.floor((i + 1) * ratio)));
+            let sum = 0;
+            for (let j = start; j < end; j++) sum += samples[j];
+            out[i] = sum / (end - start);
+          }
+          return out;
+        }
+
+        // A 16-bit PCM mono WAV file holding the samples (floats in -1..1).
+        function encodeWav(samples, sampleRate) {
+          const bytesPerSample = 2;
+          const dataSize = samples.length * bytesPerSample;
+          const buffer = new ArrayBuffer(44 + dataSize);
+          const view = new DataView(buffer);
+          const ascii = (offset, text) => {
+            for (let i = 0; i < text.length; i++) view.setUint8(offset + i, text.charCodeAt(i));
+          };
+          ascii(0, "RIFF");
+          view.setUint32(4, 36 + dataSize, true);
+          ascii(8, "WAVE");
+          ascii(12, "fmt ");
+          view.setUint32(16, 16, true); // fmt chunk size
+          view.setUint16(20, 1, true); // PCM
+          view.setUint16(22, 1, true); // mono
+          view.setUint32(24, sampleRate, true);
+          view.setUint32(28, sampleRate * bytesPerSample, true); // byte rate
+          view.setUint16(32, bytesPerSample, true); // block align
+          view.setUint16(34, 16, true); // bits per sample
+          ascii(36, "data");
+          view.setUint32(40, dataSize, true);
+          for (let i = 0; i < samples.length; i++) {
+            const s = Math.max(-1, Math.min(1, samples[i]));
+            view.setInt16(44 + i * bytesPerSample, s < 0 ? s * 0x8000 : s * 0x7fff, true);
+          }
+          return buffer;
+        }
+
+        function rms(frame) {
+          let sum = 0;
+          for (let i = 0; i < frame.length; i++) sum += frame[i] * frame[i];
+          return frame.length ? Math.sqrt(sum / frame.length) : 0;
+        }
+
+        // --- continuous mode's end-of-speech detector -------------------------
+
+        function newDetector() {
+          return { speaking: false, aboveMs: 0, silentMs: 0, recent: [], clip: [], clipMs: 0 };
+        }
+
+        // Feed one frame; returns the finished clip's frames, or null.
+        function detectorPush(d, frame, frameMs) {
+          const loud = rms(frame) >= LEVEL_THRESHOLD;
+          if (!d.speaking) {
+            d.recent.push(frame);
+            d.aboveMs = loud ? d.aboveMs + frameMs : 0;
+            if (d.aboveMs >= MIN_SPEECH_MS) {
+              // The last MIN_SPEECH_MS of `recent` is the speech so far, and
+              // what's before it is the pre-roll.
+              d.speaking = true;
+              d.clip = d.recent;
+              d.clipMs = d.clip.length * frameMs;
+              d.recent = [];
+              d.silentMs = 0;
+              return null;
+            }
+            const keep = Math.ceil((PREROLL_MS + MIN_SPEECH_MS) / frameMs);
+            while (d.recent.length > keep) d.recent.shift();
+            return null;
+          }
+          d.clip.push(frame);
+          d.clipMs += frameMs;
+          d.silentMs = loud ? 0 : d.silentMs + frameMs;
+          if (d.silentMs >= SILENCE_MS || d.clipMs >= MAX_CLIP_MS) {
+            const clip = d.clip;
+            Object.assign(d, newDetector());
+            return clip;
+          }
+          return null;
+        }
+
+        // --- state ------------------------------------------------------------
+
+        let disabled = false; // read-only HUD: no voice service behind it
+        let turnOut = false; // from send until the response is in and speech ended
+        let mic = null; // {ctx, track, frameMs} once the mic is open
+        let micStarting = null; // the promise of opening it, made once
+        let holding = false; // hold-to-talk pressed (pointer or Space)
+        let recording = null; // hold-to-talk clip: {frames, ms}
+        let detector = newDetector();
+        let noVoiceNoted = false;
+        const speeches = new Set(); // promises of utterances not yet ended
+
+        // --- the mic ----------------------------------------------------------
+
+        const WORKLET_SOURCE = `
+          class VoiceTap extends AudioWorkletProcessor {
+            constructor(options) {
+              super();
+              this.size = options.processorOptions.frameSamples;
+              this.buf = new Float32Array(this.size);
+              this.n = 0;
+            }
+            process(inputs) {
+              const channel = inputs[0] && inputs[0][0];
+              if (channel) {
+                for (let i = 0; i < channel.length; i++) {
+                  this.buf[this.n++] = channel[i];
+                  if (this.n === this.size) {
+                    this.port.postMessage(this.buf);
+                    this.buf = new Float32Array(this.size);
+                    this.n = 0;
+                  }
+                }
+              }
+              return true;
+            }
+          }
+          registerProcessor("voice-tap", VoiceTap);
+        `;
+
+        // Opens the mic the first time it's needed (getUserMedia runs once).
+        function ensureMic() {
+          if (!micStarting) {
+            micStarting = openMic().catch((e) => {
+              micStarting = null;
+              showStatus("microphone unavailable: " + e.message);
+              throw e;
+            });
+          }
+          return micStarting;
+        }
+
+        async function openMic() {
+          const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+          const ctx = new AudioContext();
+          const url = URL.createObjectURL(
+            new Blob([WORKLET_SOURCE], { type: "application/javascript" }),
+          );
+          try {
+            await ctx.audioWorklet.addModule(url);
+          } finally {
+            URL.revokeObjectURL(url);
+          }
+          const frameSamples = Math.round((ctx.sampleRate * FRAME_MS) / 1000);
+          const tap = new AudioWorkletNode(ctx, "voice-tap", {
+            channelCount: 1,
+            channelCountMode: "explicit", // the browser mixes down to mono
+            processorOptions: { frameSamples },
+          });
+          const mute = ctx.createGain();
+          mute.gain.value = 0;
+          ctx.createMediaStreamSource(stream).connect(tap);
+          tap.connect(mute).connect(ctx.destination); // keeps the tap running
+          const track = stream.getAudioTracks()[0];
+          mic = { ctx, track, frameMs: (frameSamples / ctx.sampleRate) * 1000 };
+          tap.port.onmessage = (event) => onFrame(event.data);
+          applyMicGate();
+          if (ctx.state === "suspended") await ctx.resume();
+          return mic;
+        }
+
+        // The mic only hears while no turn is out.
+        function micIsOpen() {
+          return mic !== null && !turnOut && !disabled;
+        }
+
+        function applyMicGate() {
+          if (mic) mic.track.enabled = micIsOpen();
+          if (!micIsOpen()) {
+            recording = null;
+            detector = newDetector();
+          }
+        }
+
+        function onFrame(frame) {
+          if (!micIsOpen()) return;
+          if (recording) {
+            recording.frames.push(frame);
+            recording.ms += mic.frameMs;
+            if (recording.ms >= MAX_CLIP_MS) finishHold();
+          } else if (continuousBox.checked) {
+            const wasSpeaking = detector.speaking;
+            const clip = detectorPush(detector, frame, mic.frameMs);
+            if (clip) sendClip(clip);
+            else if (detector.speaking && !wasSpeaking) showStatus("listening... (hearing you)");
+          }
+        }
+
+        function sendClip(frames) {
+          if (!frames.length || !mic) return;
+          const samples = resample(concatFrames(frames), mic.ctx.sampleRate, TARGET_RATE);
+          const wav = encodeWav(samples, TARGET_RATE);
+          runTurn(new Blob([wav], { type: "audio/wav" }), "audio/wav");
+        }
+
+        // --- hold to talk -----------------------------------------------------
+
+        async function startHold() {
+          if (holding || disabled || turnOut || continuousBox.checked) return;
+          holding = true;
+          holdBtn.classList.add("pressed");
+          try {
+            await ensureMic();
+            if (mic.ctx.state === "suspended") await mic.ctx.resume();
+          } catch {
+            holding = false;
+            holdBtn.classList.remove("pressed");
+            return;
+          }
+          // Released, or a turn went out, while the mic was starting.
+          if (!holding || !micIsOpen()) return;
+          recording = { frames: [], ms: 0 };
+          showStatus("listening...");
+        }
+
+        function finishHold() {
+          holding = false;
+          holdBtn.classList.remove("pressed");
+          const clip = recording;
+          recording = null;
+          if (clip && micIsOpen()) sendClip(clip.frames);
+          else if (!turnOut) showIdle();
+        }
+
+        holdBtn.addEventListener("pointerdown", (event) => {
+          if (event.button !== 0) return;
+          holdBtn.setPointerCapture(event.pointerId);
+          startHold();
+        });
+        holdBtn.addEventListener("pointerup", () => {
+          if (holding) finishHold();
+        });
+        holdBtn.addEventListener("pointercancel", () => {
+          if (holding) finishHold();
+        });
+
+        // Space, unless the user is typing. Key repeat is ignored.
+        function isTyping() {
+          const el = document.activeElement;
+          if (el === textBox) return true;
+          // The dashboard's date box too: Space there is typing, not talking.
+          return Boolean(el && el.tagName === "INPUT" && el.type !== "checkbox");
+        }
+
+        document.addEventListener("keydown", (event) => {
+          if (event.code !== "Space" || isTyping()) return;
+          event.preventDefault();
+          if (event.repeat) return;
+          startHold();
+        });
+        document.addEventListener("keyup", (event) => {
+          if (event.code !== "Space") return;
+          if (!isTyping()) event.preventDefault();
+          // Ends a hold even if focus moved into the text box meanwhile.
+          if (holding) finishHold();
+        });
+        // A key released in another window never sends keyup here.
+        window.addEventListener("blur", () => {
+          if (holding) finishHold();
+        });
+
+        // --- continuous -------------------------------------------------------
+
+        continuousBox.addEventListener("change", async () => {
+          detector = newDetector();
+          updateControls();
+          if (continuousBox.checked) {
+            try {
+              await ensureMic();
+              if (mic.ctx.state === "suspended") await mic.ctx.resume();
+            } catch {
+              continuousBox.checked = false;
+              updateControls();
+              return;
+            }
+          }
+          if (!turnOut) showIdle();
+        });
+
+        // --- speaking ---------------------------------------------------------
+
+        function localVoice() {
+          if (!("speechSynthesis" in window)) return null;
+          return (
+            speechSynthesis
+              .getVoices()
+              .find((v) => v.localService === true && v.lang.toLowerCase().startsWith("en")) ||
+            null
+          );
+        }
+
+        // Says the text with a local voice; resolves when it has ended.
+        function speak(text) {
+          const voice = localVoice();
+          if (!voice) {
+            if (!noVoiceNoted) {
+              noVoiceNoted = true;
+              noteEl.textContent = NO_VOICE_NOTE;
+            }
+            return Promise.resolve();
+          }
+          const utterance = new SpeechSynthesisUtterance(text);
+          utterance.voice = voice;
+          utterance.lang = voice.lang;
+          const done = new Promise((resolve) => {
+            let check = null;
+            let emptyChecks = 0;
+            const finish = () => {
+              clearInterval(check);
+              resolve();
+            };
+            utterance.onend = finish;
+            utterance.onerror = finish;
+            // Backstop: some browsers drop onend; the queue staying empty
+            // also means this utterance has ended. One empty check isn't
+            // enough: `speaking` can lag behind speak(), and ending early
+            // would let continuous mode hear the reply.
+            check = setInterval(() => {
+              const idle = !speechSynthesis.speaking && !speechSynthesis.pending;
+              emptyChecks = idle ? emptyChecks + 1 : 0;
+              if (emptyChecks >= SPEECH_EMPTY_CHECKS) finish();
+            }, SPEECH_CHECK_MS);
+          });
+          // Held in the set until it ends, so it isn't collected early.
+          const entry = done.then(() => {
+            speeches.delete(entry);
+            utterance.onend = null;
+          });
+          speeches.add(entry);
+          speechSynthesis.speak(utterance);
+          return entry;
+        }
+
+        async function speechEnded() {
+          while (speeches.size) await Promise.all([...speeches]);
+        }
+
+        function spokenFor(result) {
+          const parts = [];
+          if (result.outcome === "reply" && result.reply) parts.push(result.reply);
+          if (result.outcome === "error") {
+            parts.push(ERROR_PHRASES[result.reason] || "Voice error: " + (result.reason || "unknown"));
+          }
+          if (result.conversation_reset) parts.push(RESET_PHRASE);
+          return parts.join(". ");
+        }
+
+        // --- the log ----------------------------------------------------------
+
+        function logLine(text, cls) {
+          const row = document.createElement("div");
+          row.className = "voice-entry " + cls;
+          row.textContent = text;
+          logEl.appendChild(row);
+          logEl.scrollTop = logEl.scrollHeight;
+        }
+
+        function logDivider(text) {
+          const row = document.createElement("div");
+          row.className = "voice-divider";
+          row.textContent = text;
+          logEl.appendChild(row);
+          logEl.scrollTop = logEl.scrollHeight;
+        }
+
+        function logResult(result) {
+          if (result.outcome === "reply") {
+            logLine("you (heard): " + (result.heard || ""), "voice-you");
+            logLine("jarvis: " + (result.reply || ""), "voice-jarvis");
+          } else if (result.outcome === "dropped" || result.outcome === "busy") {
+            let text = "dropped: " + (result.reason || "");
+            if (result.heard) text += ' (heard: "' + result.heard + '")';
+            logLine(text, "voice-dimmed");
+          } else {
+            if (result.heard) logLine("you (heard): " + result.heard, "voice-you");
+            logLine("error: " + (result.reason || "unknown"), "voice-error");
+          }
+          if (result.conversation_reset) logDivider("new conversation");
+        }
+
+        // --- status -----------------------------------------------------------
+
+        function showStatus(text) {
+          statusEl.textContent = "status: " + text;
+        }
+
+        function showIdle() {
+          if (disabled) return;
+          showStatus(continuousBox.checked ? "listening..." : "ready");
+        }
+
+        function showQuestion(question) {
+          questionEl.textContent = question ? "asks: " + question : "";
+        }
+
+        // Polls status until `turn.polling` goes false.
+        async function pollTurnStatus(turn) {
+          while (turn.polling) {
+            try {
+              const res = await fetch("/api/voice/status");
+              if (res.ok && turn.polling) {
+                const status = await res.json();
+                if (turn.polling) onTurnStatus(turn, status);
+              }
+            } catch {
+              // The turn's own request reports failures.
+            }
+            await new Promise((resolve) => setTimeout(resolve, STATUS_POLL_MS));
+          }
+        }
+
+        function onTurnStatus(turn, status) {
+          showStatus(STATE_LABELS[status.state] || "working...");
+          if (status.state === "awaiting_confirmation") {
+            showQuestion(status.question);
+            if (!turn.askedForOk) {
+              turn.askedForOk = true;
+              speak(CONFIRM_PHRASE);
+            }
+          } else {
+            showQuestion(null);
+          }
+        }
+
+        // --- turns ------------------------------------------------------------
+
+        function localError(reason) {
+          return { outcome: "error", heard: null, reply: null, reason, conversation_reset: false };
+        }
+
+        async function postTurn(body, contentType) {
+          try {
+            const res = await fetch("/api/voice/turn", {
+              method: "POST",
+              headers: { "Content-Type": contentType },
+              body,
+            });
+            if (res.status === 200 || res.status === 409) return await res.json();
+            return localError("request refused (HTTP " + res.status + ")");
+          } catch {
+            return localError("voice service unreachable");
+          }
+        }
+
+        function setTurnOut(out) {
+          turnOut = out;
+          applyMicGate();
+          updateControls();
+        }
+
+        function updateControls() {
+          holdBtn.disabled = disabled || turnOut || continuousBox.checked;
+          textBox.disabled = disabled || turnOut;
+          sendBtn.disabled = disabled || turnOut;
+          continuousBox.disabled = disabled;
+          resetBtn.disabled = disabled;
+        }
+
+        // One turn: the mic stays closed from here until the response is in
+        // and anything said about it has finished, whatever the status says.
+        async function runTurn(body, contentType) {
+          if (turnOut || disabled) return;
+          setTurnOut(true);
+          showStatus("sending...");
+          const turn = { polling: true, askedForOk: false };
+          pollTurnStatus(turn);
+          let result;
+          try {
+            result = await postTurn(body, contentType);
+          } finally {
+            turn.polling = false;
+          }
+          showQuestion(null);
+          try {
+            logResult(result);
+            const said = spokenFor(result);
+            if (said) speak(said);
+            if (speeches.size) showStatus("speaking...");
+            await speechEnded();
+          } finally {
+            setTurnOut(false);
+            showIdle();
+          }
+        }
+
+        form.addEventListener("submit", (event) => {
+          event.preventDefault();
+          const text = textBox.value.trim();
+          if (!text || turnOut || disabled) return;
+          textBox.value = "";
+          runTurn(JSON.stringify({ text }), "application/json");
+        });
+
+        resetBtn.addEventListener("click", async () => {
+          if (disabled) return;
+          try {
+            const res = await fetch("/api/voice/reset", { method: "POST" });
+            if (res.status === 409) {
+              logLine(FINISH_FIRST, "voice-dimmed");
+            } else if (res.ok) {
+              logDivider("new conversation");
+            } else {
+              logLine("couldn't start a new conversation (HTTP " + res.status + ")", "voice-error");
+            }
+          } catch {
+            logLine("voice service unreachable", "voice-error");
+          }
+        });
+
+        // --- start-up ---------------------------------------------------------
+
+        function disablePanel(message) {
+          disabled = true;
+          continuousBox.checked = false;
+          applyMicGate();
+          updateControls();
+          showStatus(message);
+        }
+
+        async function initVoicePanel() {
+          updateControls();
+          let res;
+          try {
+            res = await fetch("/api/voice/status");
+          } catch {
+            showStatus("voice service unreachable");
+            return;
+          }
+          if (res.status === 404) {
+            disablePanel(NOT_RUNNING);
+            return;
+          }
+          if (!res.ok) {
+            showStatus("voice status unavailable (HTTP " + res.status + ")");
+            return;
+          }
+          let status;
+          try {
+            status = await res.json();
+          } catch {
+            showStatus("voice status unreadable");
+            return;
+          }
+          const history = status.history || [];
+          for (const result of history) logResult(result);
+          const lastAt = history.length ? history[history.length - 1].at : "";
+          if (status.state && status.state !== "idle") await resumeRunningTurn(status, lastAt);
+          else showIdle();
+        }
+
+        // The page was loaded while a turn was running (a reload mid-turn):
+        // treat it like our own turn. Closed mic, locked controls, poll until
+        // idle, log what's new, speak only the newest result, then reopen.
+        // Results newer than `lastAt`. Compared by time, not by count: the
+        // server keeps only the last 50, so once it's full the length stops growing.
+        // `at` is UTC ISO 8601 from one clock, so string order is time order.
+        function newerThan(history, lastAt) {
+          return (history || []).filter((r) => (r.at || "") > lastAt);
+        }
+
+        async function resumeRunningTurn(status, lastAt) {
+          setTurnOut(true);
+          const turn = { polling: true, askedForOk: false };
+          let failedPolls = 0;
+          let lostContact = false;
+          try {
+            onTurnStatus(turn, status);
+            while (status.state && status.state !== "idle") {
+              if (failedPolls >= RESUME_MAX_FAILED_POLLS) {
+                showQuestion(null);
+                lostContact = true;
+                return;
+              }
+              await new Promise((resolve) => setTimeout(resolve, STATUS_POLL_MS));
+              try {
+                const res = await fetch("/api/voice/status");
+                if (!res.ok) {
+                  failedPolls += 1;
+                  continue;
+                }
+                status = await res.json();
+                failedPolls = 0;
+              } catch {
+                failedPolls += 1;
+                continue;
+              }
+              onTurnStatus(turn, status);
+            }
+            showQuestion(null);
+            const fresh = newerThan(status.history, lastAt);
+            for (const result of fresh) logResult(result);
+            if (fresh.length) {
+              const said = spokenFor(fresh[fresh.length - 1]);
+              if (said) speak(said);
+              if (speeches.size) showStatus("speaking...");
+            }
+            await speechEnded();
+          } finally {
+            setTurnOut(false);
+            if (lostContact) showStatus("lost contact with the voice service; reload to retry");
+            else showIdle();
+          }
+        }
+
+        if ("speechSynthesis" in window) {
+          speechSynthesis.getVoices(); // starts the voice list loading
+        }
+        initVoicePanel();
+      })();
     </script>
   </body>
 </html>

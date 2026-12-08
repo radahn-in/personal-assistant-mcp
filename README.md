@@ -69,6 +69,29 @@ settings files, and doesn't load the server a second time from `.mcp.json`
 Two tests start Claude Code for real and are skipped by default. Run them
 with `uv run pytest -m live -v -s`.
 
+## Voice HUD
+
+```sh
+uv sync --extra voice      # add --extra voice-gpu for the GPU libraries
+uv run python -m voice.service
+```
+
+Then open `http://localhost:8420` (not `127.0.0.1`, which redirects there).
+Hold the mic button or Space to talk, or switch on continuous mode. Only the
+HUD page on this machine may start a turn.
+
+Spoken clips are transcribed on this machine with faster-whisper. The model
+downloads once, on first use (about 1.5 GB). `VOICE_STT_DEVICE` picks the
+device: `auto` (default), `cuda` or `cpu`. With `auto`, a GPU that won't load
+falls back to the CPU and the service prints
+`GPU speech-to-text unavailable (...); using CPU`.
+
+Delete and reschedule questions are still asked in the terminal running
+`voice.service`: answer the `[y/N]` there, as with the voice client.
+
+The speech tests in `tests/test_voice_live.py` need two clips recorded first;
+see `tests/fixtures/README.md`.
+
 ## Times
 
 Event times are ISO 8601. Include an offset (`2026-12-09T14:00:00+01:00`);

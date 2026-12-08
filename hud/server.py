@@ -27,6 +27,16 @@ def _read_jsonl_tail(path: Path, limit: int = 20) -> list[dict]:
     return entries[:limit]
 
 
+def state_payload() -> dict:
+    """What `/api/state` returns: tasks, events and the recent audit log."""
+    return {
+        "tasks": _read_json(DATA / "tasks.json", []),
+        "events": _read_json(DATA / "calendar.json", []),
+        "log": _read_jsonl_tail(DATA / "audit_log.jsonl", limit=15),
+        "server_time": datetime.now(UTC).isoformat(),
+    }
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, format: str, *args):
         pass  # quiet — don't spam stdout on every poll
@@ -41,17 +51,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.path == "/api/state":
-            tasks = _read_json(DATA / "tasks.json", [])
-            events = _read_json(DATA / "calendar.json", [])
-            log = _read_jsonl_tail(DATA / "audit_log.jsonl", limit=15)
-            self._send_json(
-                {
-                    "tasks": tasks,
-                    "events": events,
-                    "log": log,
-                    "server_time": datetime.now(UTC).isoformat(),
-                }
-            )
+            self._send_json(state_payload())
             return
 
         if self.path == "/" or self.path == "/index.html":

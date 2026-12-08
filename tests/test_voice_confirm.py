@@ -4,8 +4,9 @@ import os
 
 import anyio
 import pytest
-from mcp_types import ElicitRequestFormParams, ElicitRequestURLParams, ElicitResult
+from mcp_types import ElicitRequestURLParams, ElicitResult
 
+from tests.helpers import CONFIRM, form
 from voice.confirm import (
     StdinReader,
     TerminalConfirmer,
@@ -19,17 +20,6 @@ from voice.confirm import (
 pytestmark = pytest.mark.anyio
 
 DELETE_PROMPT = "Permanently delete this? [y/N]"
-CONFIRM = {
-    "type": "object",
-    "properties": {"confirm": {"type": "boolean", "title": "Yes, delete it"}},
-    "required": ["confirm"],
-}
-
-
-def form(schema=CONFIRM, message='Delete the task "Renew passport" (abc)?'):
-    return ElicitRequestFormParams(
-        mode="form", message=message, requested_schema=schema
-    )
 
 
 def with_confirm(**field):
