@@ -1,7 +1,8 @@
 # Live test fixtures
 
 The live speech tests (`uv run pytest -m live -v -s`) need two clips recorded
-by hand. Each test skips with a reason until its clip exists. Both must be
+by hand. They're a recording of your voice, so they're gitignored and stay on
+your machine: never commit them. Each test skips with a reason until its clip exists. Both must be
 about 2 s, 16 kHz, mono, 16-bit WAV.
 
 - `say_what_tasks.wav`: you saying "what tasks do I have" (or "what task do I have"), clearly.
