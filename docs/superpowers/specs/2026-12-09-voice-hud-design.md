@@ -80,10 +80,13 @@ and no CORS is needed. `hud/server.py` stays runnable as the read-only dashboard
 - Starlette app on uvicorn. Both go in the `voice` extra.
 - Binds **127.0.0.1 only**, port 8420 (same as the HUD; one or the other runs).
   It prints `http://localhost:8420` as the address to open.
+- **One address: `http://localhost:8420`.** Browsers treat `localhost` and
+  `127.0.0.1` as different origins, so only one can be the page's origin. A GET to
+  `127.0.0.1:8420` gets a 308 redirect to the same path on `localhost:8420`.
 - **Origin check on every non-GET request:** the `Origin` header must be exactly
-  `http://localhost:8420` or `http://127.0.0.1:8420`. A missing or other Origin
-  gets 403. A **Host check** (`localhost:8420` / `127.0.0.1:8420`) on every
-  request blocks DNS rebinding.
+  `http://localhost:8420`. A missing or other Origin gets 403.
+- **Host check on every request** blocks DNS rebinding. Host must be
+  `localhost:8420`, or `127.0.0.1:8420` (only to be redirected). Anything else gets 403.
 - Command endpoints are POST with a JSON or binary body, never GET, so a link or
   `<img>` on another site can't trigger one.
 - On start it opens the upstream server and pass-through (Part 3's
@@ -120,7 +123,9 @@ but the server's lock is the guarantee.
    whole transcript matches the known-hallucination list ("thank you for
    watching", "thanks for watching", "subtitles by …", "you", etc.;
    case- and punctuation-insensitive, whole-transcript match only, so a real
-   sentence containing "thank you" passes). → `dropped: didn't catch that`,
+   sentence containing "thank you" passes). It will sometimes drop a real bare
+   "thank you". That's accepted, because the log shows it. The list is for known Whisper
+   hallucinations only and must not grow into general filtering. → `dropped: didn't catch that`,
    with the raw transcript included so the log can show it.
 5. **Ask the assistant:** `client.query(transcript)`, then collect the final
    assistant text from `receive_response()`. Status is `thinking`.
@@ -170,17 +175,22 @@ The page polls `/api/voice/status` every 500 ms while a turn runs. On
 - says out loud "I need your OK in the terminal" (fixed phrase; never the
   model-written title),
 - shows the question in the panel as inert text,
-- keeps the mic closed. In continuous mode it doesn't listen at all until the turn
-  ends; the 409 lock is the backstop.
+- keeps the mic closed through **every** ending of the confirmation (yes, no,
+  timeout, cancel). Only the end of the turn reopens it. In continuous mode it
+  doesn't listen at all until the turn ends; the 409 lock is the backstop.
 
 ### Speech-to-text and the CPU fallback
 
 - **GPU:** `large-v3-turbo`, `compute_type="int8_float16"` (fits in 8 GB).
   cuBLAS and cuDNN come from pip wheels (`nvidia-cublas-cu12`,
-  `nvidia-cudnn-cu12`) in an optional `voice-gpu` extra. Changing
-  `LD_LIBRARY_PATH` after the process starts has no effect, so the service preloads
-  those libraries with `ctypes` before importing faster-whisper (or re-execs itself
-  with the path set; the builder decides which).
+  `nvidia-cudnn-cu12`) in an optional `voice-gpu` extra. CTranslate2 only
+  finds them if their folders are on `LD_LIBRARY_PATH` **when the process starts**.
+  Setting it from inside Python is too late. So `python -m voice.service` works out
+  the wheels' `lib` folders and, if they're missing from `LD_LIBRARY_PATH`, re-execs
+  itself once with them added. That happens before anything imports faster-whisper.
+- The usual failure shows up on the **first transcription**, not at load time. That's
+  why the warm-up transcription is part of the GPU check: a load that succeeds followed
+  by a warm-up that fails still falls back to the CPU.
 - Whisper models download on first use into the default Hugging Face cache, and the
   first start says so ("downloading speech model, ~1.5 GB, once").
 - **CPU fallback:** `small.en`, `compute_type="int8"`. Used automatically if
@@ -221,12 +231,19 @@ The page polls `/api/voice/status` every 500 ms while a turn runs. On
 - **Hold to talk:** pointer down/up on the button. Space keydown/keyup does the same
   unless focus is in the text box; key repeat is ignored. Release sends the clip.
 - **Continuous:** the browser's own end-of-speech detector, energy-based on the
-  mic stream. A clip starts when the level stays above a threshold, and ends
-  after about 0.8 s below it. A pre-roll of about 0.3 s keeps first syllables.
+  mic stream, with two settings as named constants:
+  - **Minimum speech length:** about 300 ms. The level must stay above the threshold
+    this long before a clip starts, so keyboard clicks don't start one.
+  - **Silence wait:** about 750 ms below the threshold ends the clip, so a pause
+    mid-sentence doesn't cut the user off.
+
+  A pre-roll of about 0.3 s keeps first syllables.
   Silence and short noises are then caught by the server's checks above.
   A Silero-based detector is a later upgrade if false starts annoy.
 - The log shows what Whisper heard, word for word, dropped clips included
-  (dimmed), so a misheard command is visible.
+  (dimmed), so a misheard command is visible. **Busy drops are logged too**
+  ("dropped: still working on the last one, say it again"), so a hold-to-talk clip
+  refused with 409 never looks like Jarvis ignored you.
 - No third-party scripts or CDNs. Everything the page loads comes from this service.
 
 ### Files
@@ -242,8 +259,10 @@ The page polls `/api/voice/status` every 500 ms while a turn runs. On
 ## Tests
 
 Free (default suite):
-1. **Origin/Host:** POST with no Origin, a foreign Origin, or a foreign Host → 403, and no
-   turn runs. Both allowed origins → OK. A GET on a command path is not allowed.
+1. **Origin/Host:** POST with no Origin, a foreign Origin, Origin
+   `http://127.0.0.1:8420`, or a foreign Host → 403, and no turn runs. Origin
+   `http://localhost:8420` → OK. A GET on `127.0.0.1:8420/` → 308 to
+   `localhost:8420/`. A GET on a command path is not allowed.
 2. **Bind:** the service's configured host is `127.0.0.1`.
 3. **Busy:** a second turn while one is blocked → 409, and the fake client saw one
    query. Reset during a turn → refused.
@@ -255,6 +274,9 @@ Free (default suite):
    confirmer waits, and is cleared after yes, no, timeout and error. A late `True` after the
    timeout still doesn't delete (re-run of Part 3's check through the wrapper).
 7. **Fallback:** a fake GPU loader that raises → CPU model chosen, one readable line.
+   A fake GPU model that loads but raises on the warm-up transcription → also
+   CPU, one readable line. The re-exec helper adds missing wheel `lib` folders
+   to `LD_LIBRARY_PATH` and does nothing when they're already there (no exec loop).
 8. **Typed turn** skips speech-to-text and reaches the client verbatim.
 8a. **Failures:** a fake client that raises → `error`, the lock is released, and the same client
    is kept. A fake client that hangs past the (shortened) turn limit → `error` with
@@ -270,7 +292,8 @@ Live (`-m live`, run once before merge):
 
 Manual checklist (in the PR): mic prompt appears at `http://localhost:8420`;
 hold-to-talk by button and Space; continuous on/off; echo guard; a delete
-announces itself and the mic stays closed until y/N; only local voices
+announces itself, and the mic stays closed after yes, no and a timeout until the turn ends;
+`127.0.0.1:8420` redirects to `localhost`; a busy drop shows in the log; only local voices
 speak; the log shows raw transcripts.
 
 ## Left to the builder
