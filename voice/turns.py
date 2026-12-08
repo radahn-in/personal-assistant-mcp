@@ -25,6 +25,7 @@ from claude_agent_sdk import (
     ClaudeSDKClient,
     CLIConnectionError,
     ProcessError,
+    ResultMessage,
     TextBlock,
 )
 
@@ -41,6 +42,9 @@ TIMED_OUT = "timed out"
 USAGE_LIMIT = "usage limit reached"
 WENT_WRONG = "something went wrong; details in the terminal"
 STOPPED = "voice service stopped; restart it"
+
+OPEN_TIMEOUT_S = 60.0
+"""How long starting a conversation may take before the worker gives up."""
 
 CLOSE_TIMEOUT_S = 10.0
 """How long to wait for a stuck conversation to shut down before moving on."""
@@ -70,6 +74,42 @@ class Assistant(Protocol):
 OpenAssistant = Callable[[], AbstractAsyncContextManager[Assistant]]
 
 
+LIMIT_ERRORS = frozenset({"rate_limit", "billing_error"})
+"""`AssistantMessage.error` kinds that mean the account can't run more turns."""
+
+
+class AssistantError(Exception):
+    """Claude answered with an error (usage limit, API failure, ...), not a reply.
+
+    The SDK reports these on messages instead of raising, so `SdkAssistant`
+    raises this. `str()` carries the kind and any text, for the terminal log.
+    """
+
+    def __init__(self, kind: str, detail: str = "", *, usage_limit: bool = False):
+        self.kind = kind
+        self.usage_limit = usage_limit
+        label = "usage limit reached" if usage_limit else "Claude reported an error"
+        super().__init__(f"{label} ({kind})" + (f": {detail}" if detail else ""))
+
+
+def _text(message: AssistantMessage) -> str:
+    return "\n".join(b.text for b in message.content if isinstance(b, TextBlock))
+
+
+def _error_in(message: object) -> AssistantError | None:
+    """The error a response message reports, if it reports one."""
+    if isinstance(message, AssistantMessage) and message.error:
+        return AssistantError(
+            message.error, _text(message), usage_limit=message.error in LIMIT_ERRORS
+        )
+    if isinstance(message, ResultMessage) and message.is_error:
+        detail = "; ".join(message.errors or []) or message.result or ""
+        return AssistantError(
+            message.subtype, detail, usage_limit=message.api_error_status == 429
+        )
+    return None
+
+
 class SdkAssistant:
     """One Claude conversation through the Agent SDK."""
 
@@ -77,16 +117,19 @@ class SdkAssistant:
         self._client = client
 
     async def ask(self, text: str) -> str:
+        """The reply's text; raises `AssistantError` if Claude reported one."""
         await self._client.query(text)
         parts: list[str] = []
+        error: AssistantError | None = None
+        # Read to the end even after an error, so nothing of this turn is
+        # left over to be read as the next turn's answer.
         async for message in self._client.receive_response():
-            if isinstance(message, AssistantMessage):
-                parts.extend(
-                    block.text
-                    for block in message.content
-                    if isinstance(block, TextBlock)
-                )
-        return "\n".join(parts)
+            error = error or _error_in(message)
+            if isinstance(message, AssistantMessage) and not message.error:
+                parts.append(_text(message))
+        if error is not None:
+            raise error
+        return "\n".join(p for p in parts if p)
 
 
 @asynccontextmanager
@@ -108,14 +151,18 @@ class _Job:
 class _Conversation:
     """The open assistant, which the worker can throw away and reopen."""
 
-    def __init__(self, open_assistant: OpenAssistant) -> None:
+    def __init__(self, open_assistant: OpenAssistant, open_timeout: float) -> None:
         self._open = open_assistant
+        self._open_timeout = open_timeout
         self._context: AbstractAsyncContextManager[Assistant] | None = None
         self.assistant: Assistant | None = None
 
     async def open(self) -> None:
         context = self._open()
-        self.assistant = await context.__aenter__()
+        # A hang here would leave the session busy forever; a TimeoutError
+        # instead stops the worker, and every caller hears it stopped.
+        with anyio.fail_after(self._open_timeout):
+            self.assistant = await context.__aenter__()
         self._context = context
 
     async def close(self) -> None:
@@ -140,8 +187,10 @@ class VoiceSession:
         *,
         turn_timeout: float = 240.0,
         history_size: int = 50,
+        open_timeout: float = OPEN_TIMEOUT_S,
     ) -> None:
         self._transcriber = transcriber
+        self._open_timeout = open_timeout
         self._turn_timeout = turn_timeout
         self._history: deque[TurnResult] = deque(maxlen=history_size)
         self._send, self._receive = anyio.create_memory_object_stream[_Job](1)
@@ -156,7 +205,7 @@ class VoiceSession:
     async def run(self, open_assistant: OpenAssistant) -> None:
         """Own the conversation and serve jobs, one at a time, forever."""
         try:
-            conversation = _Conversation(open_assistant)
+            conversation = _Conversation(open_assistant, self._open_timeout)
             await conversation.open()
             try:
                 async with self._receive:
@@ -205,7 +254,11 @@ class VoiceSession:
                 lost = TurnResult("error", heard=heard, reason=WENT_WRONG)
         except Exception as e:
             log.exception("voice turn failed")
-            reason = USAGE_LIMIT if "limit" in str(e).lower() else WENT_WRONG
+            if isinstance(e, AssistantError):
+                limited = e.usage_limit
+            else:
+                limited = "limit" in str(e).lower()
+            reason = USAGE_LIMIT if limited else WENT_WRONG
             return TurnResult(
                 "error", heard=heard if isinstance(heard, str) else None, reason=reason
             )

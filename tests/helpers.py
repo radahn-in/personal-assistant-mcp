@@ -152,6 +152,7 @@ class FakeOpener:
     def __init__(self, assistant: FakeAssistant | None = None, fail=None):
         self.assistant = assistant or FakeAssistant()
         self.fail = fail  # raised on enter
+        self.hang = False  # set to make the next enter hang forever
         self.opens = 0
         self.closes = 0
 
@@ -159,6 +160,8 @@ class FakeOpener:
     async def __call__(self):
         if self.fail is not None:
             raise self.fail
+        if self.hang:
+            await anyio.sleep_forever()
         self.opens += 1
         try:
             yield self.assistant

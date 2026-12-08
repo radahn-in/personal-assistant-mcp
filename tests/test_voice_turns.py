@@ -5,7 +5,7 @@ from contextlib import asynccontextmanager
 import anyio
 import numpy
 import pytest
-from claude_agent_sdk import ProcessError
+from claude_agent_sdk import AssistantMessage, ProcessError, ResultMessage, TextBlock
 
 from tests.helpers import (
     FakeAssistant,
@@ -17,7 +17,7 @@ from tests.helpers import (
     wav,
 )
 from voice.confirm import AnnouncingConfirmer, fail_closed
-from voice.turns import VoiceSession
+from voice.turns import SdkAssistant, VoiceSession
 
 pytestmark = pytest.mark.anyio
 
@@ -313,3 +313,136 @@ async def test_late_true_through_wrapper_is_no():
         result = await callback(None, form())
     assert result.action == "cancel"
     assert done == [True]
+
+
+# --- starting a conversation can't hang the session ---------------------------
+
+
+async def test_rebuild_that_hangs_stops_the_service():
+    assistant = FakeAssistant(block=anyio.Event())  # never set
+    open_fake = FakeOpener(assistant)
+    session = VoiceSession(FakeTranscriber(), turn_timeout=0.1, open_timeout=0.1)
+    with anyio.fail_after(1):
+        async with anyio.create_task_group() as tg:
+
+            async def worker():
+                with pytest.raises(TimeoutError):
+                    await session.run(open_fake)
+
+            tg.start_soon(worker)
+            await wait_until(lambda: open_fake.opens == 1)
+            open_fake.hang = True
+            current = await session.submit_text("hi")
+        later = await session.submit_text("again")
+    stopped = ("error", "voice service stopped; restart it")
+    assert (current.outcome, current.reason) == stopped
+    assert (later.outcome, later.reason) == stopped
+
+
+async def test_reset_that_hangs_stops_the_service():
+    open_fake = FakeOpener()
+    session = VoiceSession(FakeTranscriber(), open_timeout=0.1)
+    with anyio.fail_after(1):
+        async with anyio.create_task_group() as tg:
+
+            async def worker():
+                with pytest.raises(TimeoutError):
+                    await session.run(open_fake)
+
+            tg.start_soon(worker)
+            await wait_until(lambda: open_fake.opens == 1)
+            open_fake.hang = True
+            assert await session.reset() is False
+        later = await session.submit_text("again")
+    assert (later.outcome, later.reason) == (
+        "error",
+        "voice service stopped; restart it",
+    )
+    assert session.status()["state"] == "idle"
+
+
+# --- the real SDK's error reporting -------------------------------------------
+
+
+class StubClient:
+    """Stands in for `ClaudeSDKClient`: records queries, replays scripted messages."""
+
+    def __init__(self, *messages):
+        self.messages = messages
+        self.queries: list[str] = []
+
+    async def query(self, text):
+        self.queries.append(text)
+
+    async def receive_response(self):
+        for message in self.messages:
+            yield message
+
+
+def said(*texts, error=None):
+    return AssistantMessage(
+        content=[TextBlock(t) for t in texts], model="claude", error=error
+    )
+
+
+def result(is_error=False, **fields):
+    return ResultMessage(
+        subtype=fields.pop("subtype", "success"),
+        duration_ms=1,
+        duration_api_ms=1,
+        is_error=is_error,
+        num_turns=1,
+        session_id="s",
+        **fields,
+    )
+
+
+async def sdk_turn(client: StubClient, text: str = "hi"):
+    @asynccontextmanager
+    async def open_stub():
+        yield SdkAssistant(client)
+
+    session = VoiceSession(FakeTranscriber())
+    async with running(session, open_stub):
+        return await session.submit_text(text)
+
+
+async def test_sdk_reply_joins_text():
+    client = StubClient(
+        said("You have two tasks."), said("Both are due Friday."), result()
+    )
+    got = await sdk_turn(client, "what's pending?")
+    assert client.queries == ["what's pending?"]
+    assert got.outcome == "reply"
+    assert got.reply == "You have two tasks.\nBoth are due Friday."
+
+
+async def test_sdk_rate_limit_is_usage_limit_and_keeps_conversation():
+    client = StubClient(
+        said("You've hit your limit", error="rate_limit"), result(is_error=True)
+    )
+    got = await sdk_turn(client)
+    assert (got.outcome, got.reason) == ("error", "usage limit reached")
+    assert got.conversation_reset is False
+
+
+async def test_sdk_error_result_is_generic():
+    got = await sdk_turn(
+        StubClient(
+            said("partial"), result(is_error=True, subtype="error_during_execution")
+        )
+    )
+    assert (got.outcome, got.reason) == (
+        "error",
+        "something went wrong; details in the terminal",
+    )
+
+
+async def test_sdk_server_error_is_generic_even_if_text_says_limit():
+    got = await sdk_turn(
+        StubClient(said("Rate limited upstream", error="server_error"), result())
+    )
+    assert (got.outcome, got.reason) == (
+        "error",
+        "something went wrong; details in the terminal",
+    )
