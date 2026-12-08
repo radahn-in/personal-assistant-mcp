@@ -1,6 +1,8 @@
 """Part 3, live: start Claude Code for real (uses your Claude login and usage).
 
-Skipped by default. Run once before merging:
+Skipped by default. The speech tests also need two recorded clips in
+tests/fixtures/ (see the README there) and skip until they exist. Run once
+before merging:
 
     uv run pytest -m live -v -s
 
@@ -9,6 +11,7 @@ nothing in data/ is touched.
 """
 
 import time
+from pathlib import Path
 
 import anyio
 import pytest
@@ -17,7 +20,10 @@ from claude_agent_sdk import ClaudeSDKClient, SystemMessage
 import server
 from storage.task_store import list_tasks
 from voice.passthrough import SERVER_NAME, build_passthrough, open_upstream
+from voice.service import build_voice_options
+from voice.stt import clip_problem, decode_wav, load_transcriber, transcript_problem
 from voice.test_client import build_options
+from voice.turns import VoiceSession, open_sdk_assistant
 
 pytestmark = [pytest.mark.live, pytest.mark.anyio]
 
@@ -98,3 +104,48 @@ async def test_tool_timeout_reaches_inprocess_tools():
     assert "cancelled" in times, "MCP_TOOL_TIMEOUT did not reach the in-process tool"
     assert limit_s - 1 <= waited <= 30
     assert [t.id for t in list_tasks()] == [tid]
+
+
+FIXTURES = Path(__file__).parent / "fixtures"
+
+
+def _fixture(name: str) -> bytes:
+    path = FIXTURES / name
+    if not path.exists():
+        pytest.skip(f"record tests/fixtures/{name} first: see README 'Voice HUD'")
+    return path.read_bytes()
+
+
+def test_whisper_hears_the_fixture():
+    samples = decode_wav(_fixture("say_what_tasks.wav"))
+    transcriber = load_transcriber("auto")
+    print("\nSpeech-to-text:", type(transcriber).__name__)
+    heard = transcriber.transcribe(samples).text
+    print("Heard:", heard)
+    assert "tasks" in heard.lower()
+
+
+def test_room_noise_never_reaches_model():
+    samples = decode_wav(_fixture("room_noise.wav"))
+    problem = clip_problem(samples)
+    if problem is None:
+        problem = transcript_problem(load_transcriber("auto").transcribe(samples))
+    assert problem is not None
+
+
+async def test_spoken_turn_end_to_end():
+    clip = _fixture("say_what_tasks.wav")
+    session = VoiceSession(load_transcriber("auto"))
+    async with open_upstream(server.mcp, _never_asked) as upstream:
+        passthrough = await build_passthrough(upstream)
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(
+                session.run,
+                lambda: open_sdk_assistant(build_voice_options(passthrough)),
+            )
+            with anyio.fail_after(240):
+                result = await session.submit_audio(clip)
+            tg.cancel_scope.cancel()
+    print("\nHeard:", result.heard, "\nReply:", result.reply)
+    assert result.outcome == "reply", result
+    assert result.reply and result.reply.strip()
