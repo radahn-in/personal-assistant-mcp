@@ -560,6 +560,7 @@
         const PREROLL_MS = 300; // continuous: audio kept from before the start
         const MAX_CLIP_MS = 30000; // a clip is sent once it gets this long
         const STATUS_POLL_MS = 500; // status poll while a turn is out
+        const RESUME_MAX_FAILED_POLLS = 20; // ~10 s of failed polls after a reload: give up and unlock
         const SPEECH_CHECK_MS = 250; // backstop for a missing utterance onend
         const SPEECH_EMPTY_CHECKS = 3; // consecutive empty-queue checks before it counts
 
@@ -1159,31 +1160,51 @@
           }
           const history = status.history || [];
           for (const result of history) logResult(result);
-          if (status.state && status.state !== "idle") await resumeRunningTurn(status, history.length);
+          const lastAt = history.length ? history[history.length - 1].at : "";
+          if (status.state && status.state !== "idle") await resumeRunningTurn(status, lastAt);
           else showIdle();
         }
 
         // The page was loaded while a turn was running (a reload mid-turn):
         // treat it like our own turn. Closed mic, locked controls, poll until
         // idle, log what's new, speak only the newest result, then reopen.
-        async function resumeRunningTurn(status, seen) {
+        // Results newer than `lastAt`. Compared by time, not by count: the
+        // server keeps only the last 50, so once it's full the length stops growing.
+        // `at` is UTC ISO 8601 from one clock, so string order is time order.
+        function newerThan(history, lastAt) {
+          return (history || []).filter((r) => (r.at || "") > lastAt);
+        }
+
+        async function resumeRunningTurn(status, lastAt) {
           setTurnOut(true);
           const turn = { polling: true, askedForOk: false };
+          let failedPolls = 0;
+          let lostContact = false;
           try {
             onTurnStatus(turn, status);
             while (status.state && status.state !== "idle") {
+              if (failedPolls >= RESUME_MAX_FAILED_POLLS) {
+                showQuestion(null);
+                lostContact = true;
+                return;
+              }
               await new Promise((resolve) => setTimeout(resolve, STATUS_POLL_MS));
               try {
                 const res = await fetch("/api/voice/status");
-                if (!res.ok) continue;
+                if (!res.ok) {
+                  failedPolls += 1;
+                  continue;
+                }
                 status = await res.json();
+                failedPolls = 0;
               } catch {
+                failedPolls += 1;
                 continue;
               }
               onTurnStatus(turn, status);
             }
             showQuestion(null);
-            const fresh = (status.history || []).slice(seen);
+            const fresh = newerThan(status.history, lastAt);
             for (const result of fresh) logResult(result);
             if (fresh.length) {
               const said = spokenFor(fresh[fresh.length - 1]);
@@ -1193,7 +1214,8 @@
             await speechEnded();
           } finally {
             setTurnOut(false);
-            showIdle();
+            if (lostContact) showStatus("lost contact with the voice service; reload to retry");
+            else showIdle();
           }
         }
 
