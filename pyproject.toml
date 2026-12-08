@@ -12,6 +12,14 @@ dependencies = [
 [project.optional-dependencies]
 voice = [
     "claude-agent-sdk>=0.2.151",
+    "faster-whisper>=1.1.0",
+    "starlette>=0.40",
+    "uvicorn>=0.30",
+]
+# CUDA 12 + cuDNN 9 libraries that CTranslate2 4.x needs for the GPU
+voice-gpu = [
+    "nvidia-cublas-cu12>=12.0",
+    "nvidia-cudnn-cu12>=9.0,<10",
 ]
 
 [dependency-groups]
