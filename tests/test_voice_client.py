@@ -20,7 +20,26 @@ def test_options_locked_down():
     options = build_options(DUMMY)
     assert options.tools == []
     assert options.allowed_tools == [f"mcp__{SERVER_NAME}__*"]
-    assert {"Bash", "Write", "Edit"} <= set(options.disallowed_tools)
+    assert {
+        "Bash",
+        "Write",
+        "Edit",
+        "MultiEdit",
+        "NotebookEdit",
+        "Read",
+        "LS",
+        "Glob",
+        "Grep",
+        "WebFetch",
+        "WebSearch",
+        "Task",
+        "Agent",
+        "Skill",
+        "TodoWrite",
+        "ToolSearch",
+        "BashOutput",
+        "KillShell",
+    } <= set(options.disallowed_tools)
     assert options.setting_sources == []
     assert options.strict_mcp_config is True
     assert list(options.mcp_servers) == [SERVER_NAME]
