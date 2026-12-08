@@ -65,7 +65,9 @@ Audio, STT, TTS, the HUD card, spoken confirmation, phone approval, Option 1.
 ### Pieces
 
 - **`voice/confirm.py`: who answers.**
-  - `Confirmer`: `async (message: str) -> bool`. The one plug-in point;
+  - `Confirmer`: `async (message: str, prompt_line: str) -> bool`, where
+    `message` is the server's question and `prompt_line` is the fixed y/N
+    line for that kind of change. The one plug-in point;
     terminal now, voice/HUD later.
   - `TerminalConfirmer`: shows the question and reads one line. The answer
     is yes only if, after stripping surrounding whitespace and ignoring case,
@@ -105,7 +107,12 @@ Audio, STT, TTS, the HUD card, spoken confirmation, phone approval, Option 1.
     copying **name, description and input schema** as-is (raw JSON schema
     dict). Nothing is written out by hand, so the list can't drift.
   - Each handler forwards `call_tool(name, args)` and returns the content
-    and `is_error` unchanged.
+    and `is_error` unchanged. `structured_content` isn't forwarded: the SDK's
+    in-process server (`create_sdk_mcp_server`, 0.2.190) keeps only `content`
+    and `is_error`. Nothing is lost, because the server also sends every
+    structured result as text, one JSON block per item;
+    `test_structured_results_reach_the_model_as_text` fails if that stops
+    being true.
   - The SDK server is named `personal-assistant`, so the model sees the same
     `mcp__personal-assistant__*` names it sees in Claude Code.
 - **`voice/test_client.py`: options locked down.**

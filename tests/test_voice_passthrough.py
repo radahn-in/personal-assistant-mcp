@@ -170,3 +170,32 @@ async def test_cancelled_call_never_deletes(mode):
         assert [t.id for t in list_tasks()] == [tid]
         await make_handler(up, "get_tasks")({})
     assert [t.id for t in list_tasks()] == [tid]
+
+
+@pytest.mark.parametrize("mode", PROTOCOLS)
+async def test_structured_results_reach_the_model_as_text(mode):
+    """The SDK keeps only content and is_error, so structured_content is dropped
+    on the way to the model. That loses nothing only while every structured
+    result is also in the text content: one JSON block per item."""
+    async with tools_for(mode, ScriptedConfirmer()) as call:
+        await make_task(call, "Renew passport")
+        await make_task(call, "Book dentist")
+        await call(
+            "create_event",
+            title="Dentist",
+            start="2099-01-01T10:00:00",
+            end="2099-01-01T11:00:00",
+        )
+    async with open_upstream(server.mcp, ScriptedConfirmer(), mode=mode) as up:
+        structured_tools = [
+            t.name for t in (await up.list_tools()).tools if t.output_schema
+        ]
+        assert {"get_tasks", "get_events", "list_all_notes"} <= set(structured_tools)
+        args = {"find_notes": {"query": "Dentist"}}
+        for name in structured_tools:
+            raw = await up.call_tool(name, args.get(name, {}))
+            forwarded = await make_handler(up, name)(args.get(name, {}))
+            items = [json.loads(block["text"]) for block in forwarded["content"]]
+            assert raw.structured_content == {"result": items}, name
+            if name != "check_links":
+                assert items, f"{name} returned nothing to compare"

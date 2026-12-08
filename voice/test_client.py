@@ -44,6 +44,13 @@ BLOCKED_TOOLS = [
     "WebSearch",
     "Task",
     "Agent",
+    "MultiEdit",
+    "LS",
+    "Skill",
+    "TodoWrite",
+    "ToolSearch",
+    "BashOutput",
+    "KillShell",
 ]
 """A second fence behind `tools=[]`: nothing that could touch data/ directly."""
 
