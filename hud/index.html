@@ -561,6 +561,7 @@
         const MAX_CLIP_MS = 30000; // a clip is sent once it gets this long
         const STATUS_POLL_MS = 500; // status poll while a turn is out
         const SPEECH_CHECK_MS = 250; // backstop for a missing utterance onend
+        const SPEECH_EMPTY_CHECKS = 3; // consecutive empty-queue checks before it counts
 
         const CONFIRM_PHRASE = "I need your OK in the terminal";
         const RESET_PHRASE = "I lost the thread and started a new conversation";
@@ -919,16 +920,21 @@
           utterance.lang = voice.lang;
           const done = new Promise((resolve) => {
             let check = null;
+            let emptyChecks = 0;
             const finish = () => {
               clearInterval(check);
               resolve();
             };
             utterance.onend = finish;
             utterance.onerror = finish;
-            // Backstop: some browsers drop onend; the queue being empty
-            // also means this utterance has ended.
+            // Backstop: some browsers drop onend; the queue staying empty
+            // also means this utterance has ended. One empty check isn't
+            // enough: `speaking` can lag behind speak(), and ending early
+            // would let continuous mode hear the reply.
             check = setInterval(() => {
-              if (!speechSynthesis.speaking && !speechSynthesis.pending) finish();
+              const idle = !speechSynthesis.speaking && !speechSynthesis.pending;
+              emptyChecks = idle ? emptyChecks + 1 : 0;
+              if (emptyChecks >= SPEECH_EMPTY_CHECKS) finish();
             }, SPEECH_CHECK_MS);
           });
           // Held in the set until it ends, so it isn't collected early.
@@ -1081,13 +1087,16 @@
             turn.polling = false;
           }
           showQuestion(null);
-          logResult(result);
-          const said = spokenFor(result);
-          if (said) speak(said);
-          if (speeches.size) showStatus("speaking...");
-          await speechEnded();
-          setTurnOut(false);
-          showIdle();
+          try {
+            logResult(result);
+            const said = spokenFor(result);
+            if (said) speak(said);
+            if (speeches.size) showStatus("speaking...");
+            await speechEnded();
+          } finally {
+            setTurnOut(false);
+            showIdle();
+          }
         }
 
         form.addEventListener("submit", (event) => {
@@ -1148,10 +1157,42 @@
             showStatus("voice status unreadable");
             return;
           }
-          for (const result of status.history || []) logResult(result);
-          if (status.state && status.state !== "idle") {
-            showStatus(STATE_LABELS[status.state] || status.state);
-          } else {
+          const history = status.history || [];
+          for (const result of history) logResult(result);
+          if (status.state && status.state !== "idle") await resumeRunningTurn(status, history.length);
+          else showIdle();
+        }
+
+        // The page was loaded while a turn was running (a reload mid-turn):
+        // treat it like our own turn. Closed mic, locked controls, poll until
+        // idle, log what's new, speak only the newest result, then reopen.
+        async function resumeRunningTurn(status, seen) {
+          setTurnOut(true);
+          const turn = { polling: true, askedForOk: false };
+          try {
+            onTurnStatus(turn, status);
+            while (status.state && status.state !== "idle") {
+              await new Promise((resolve) => setTimeout(resolve, STATUS_POLL_MS));
+              try {
+                const res = await fetch("/api/voice/status");
+                if (!res.ok) continue;
+                status = await res.json();
+              } catch {
+                continue;
+              }
+              onTurnStatus(turn, status);
+            }
+            showQuestion(null);
+            const fresh = (status.history || []).slice(seen);
+            for (const result of fresh) logResult(result);
+            if (fresh.length) {
+              const said = spokenFor(fresh[fresh.length - 1]);
+              if (said) speak(said);
+              if (speeches.size) showStatus("speaking...");
+            }
+            await speechEnded();
+          } finally {
+            setTurnOut(false);
             showIdle();
           }
         }

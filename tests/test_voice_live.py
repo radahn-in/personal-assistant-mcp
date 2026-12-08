@@ -119,7 +119,12 @@ def _fixture(name: str) -> bytes:
 def test_whisper_hears_the_fixture():
     samples = decode_wav(_fixture("say_what_tasks.wav"))
     transcriber = load_transcriber("auto")
-    print("\nSpeech-to-text:", type(transcriber).__name__)
+    print(
+        "\nSpeech-to-text:",
+        type(transcriber).__name__,
+        getattr(transcriber, "device", "?"),
+        getattr(transcriber, "name", "?"),
+    )
     heard = transcriber.transcribe(samples).text
     print("Heard:", heard)
     assert "tasks" in heard.lower()

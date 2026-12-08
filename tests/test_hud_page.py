@@ -29,6 +29,7 @@ def test_page_has_fixed_phrases():
     for phrase in [
         "I need your OK in the terminal",
         "usage limit reached",
+        "something went wrong; details in the terminal",
         "I lost the thread and started a new conversation",
     ]:
         assert phrase in html

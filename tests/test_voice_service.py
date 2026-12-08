@@ -8,7 +8,7 @@ import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager
 
 import anyio
 import pytest
@@ -268,6 +268,37 @@ def test_stopped_worker_keeps_http_up(how, caplog):
     assert status.status_code == 200
     assert "would not start" in caplog.text
     assert "Traceback" in caplog.text
+
+
+def test_hanging_upstream_start_becomes_stopped(monkeypatch, caplog):
+    @asynccontextmanager
+    async def hanging_upstream(*args, **kwargs):
+        await anyio.sleep_forever()
+        yield  # pragma: no cover
+
+    monkeypatch.setattr(service, "open_upstream", hanging_upstream)
+    monkeypatch.setattr(service, "UPSTREAM_START_TIMEOUT_S", 0.1)
+    monkeypatch.setattr(service, "TerminalConfirmer", lambda: None)
+    session = VoiceSession(FakeTranscriber())
+    app = service.create_app(session, lambda: service.real_worker(session))
+    started = time.monotonic()
+    with TestClient(app, base_url="http://localhost:8420") as client:
+        wait_for(lambda: "voice worker stopped" in caplog.text)
+        turn = client.post("/api/voice/turn", json={"text": "hi"}, headers=GOOD)
+    assert time.monotonic() - started < GUARD_S
+    assert turn.json()["reason"] == STOPPED
+    assert "did not start within" in caplog.text
+
+
+def test_uvicorn_runs_quiet(monkeypatch):
+    calls = []
+    monkeypatch.setattr(service.uvicorn, "run", lambda app, **kw: calls.append(kw))
+    monkeypatch.setattr(service, "ensure_lib_path", lambda argv: None)
+    monkeypatch.setattr(service, "load_transcriber", lambda device: FakeTranscriber())
+    service.main()
+    assert calls == [service.UVICORN_KWARGS]
+    assert calls[0]["access_log"] is False
+    assert calls[0]["log_level"] == "warning"
 
 
 def test_shutdown_cancels_worker():

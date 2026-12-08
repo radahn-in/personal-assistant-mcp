@@ -63,8 +63,9 @@ def test_real_sentences_pass():
 
 
 class Fake:
-    def __init__(self, fail=None):
+    def __init__(self, fail=None, device="cpu"):
         self.fail = fail
+        self.device = device
 
     def transcribe(self, samples):
         if self.fail:
@@ -82,6 +83,7 @@ def test_gpu_load_failure_falls_back_to_cpu():
         load_gpu=load_gpu, load_cpu=lambda: cpu, warn=warnings.append
     )
     assert got is cpu
+    assert got.device == "cpu"
     assert len(warnings) == 1
     assert warnings[0].startswith("GPU speech-to-text unavailable (")
     assert "using CPU" in warnings[0] and "no cuDNN" in warnings[0]

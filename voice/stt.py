@@ -89,8 +89,10 @@ class Transcriber(Protocol):
 class WhisperTranscriber:
     """Wraps a `faster_whisper.WhisperModel`."""
 
-    def __init__(self, model: Any) -> None:
+    def __init__(self, model: Any, device: str = "cpu", name: str = "") -> None:
         self._model = model
+        self.device = device  # "cuda" or "cpu": which loader made this one
+        self.name = name  # the model, e.g. "small.en"
 
     def transcribe(self, samples: numpy.ndarray) -> Transcript:
         segments, _info = self._model.transcribe(
@@ -121,7 +123,9 @@ def _load_gpu() -> Transcriber:
     from faster_whisper import WhisperModel
 
     return WhisperTranscriber(
-        WhisperModel("large-v3-turbo", device="cuda", compute_type="int8_float16")
+        WhisperModel("large-v3-turbo", device="cuda", compute_type="int8_float16"),
+        "cuda",
+        "large-v3-turbo",
     )
 
 
@@ -130,7 +134,7 @@ def _load_cpu() -> Transcriber:
     from faster_whisper import WhisperModel
 
     return WhisperTranscriber(
-        WhisperModel("small.en", device="cpu", compute_type="int8")
+        WhisperModel("small.en", device="cpu", compute_type="int8"), "cpu", "small.en"
     )
 
 

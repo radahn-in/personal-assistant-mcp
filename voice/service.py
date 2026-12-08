@@ -12,6 +12,7 @@ process to put the CUDA libraries on LD_LIBRARY_PATH.
 
 import json
 import logging
+import math
 import os
 import sys
 from collections.abc import AsyncIterator, Awaitable, Callable
@@ -46,6 +47,16 @@ PORT = 8420
 ORIGIN = "http://localhost:8420"
 CANONICAL_HOST = "localhost:8420"
 REDIRECT_HOST = "127.0.0.1:8420"
+
+UPSTREAM_START_TIMEOUT_S = 60  # server.py plus its tools must be up by then
+UVICORN_KWARGS = {
+    "host": HOST,
+    "port": PORT,
+    # The page polls status twice a second while a delete waits; access lines
+    # would scroll the terminal's [y/N] question away.
+    "access_log": False,
+    "log_level": "warning",
+}
 
 HUD_PAGE = REPO_ROOT / "hud" / "index.html"
 
@@ -225,11 +236,22 @@ async def real_worker(session: VoiceSession) -> None:
     confirmer = AnnouncingConfirmer(
         TerminalConfirmer(), session.on_confirm_ask, session.on_confirm_done
     )
-    async with open_upstream(
-        server_params(), confirmer, timeout=CONFIRM_TIMEOUT_S
-    ) as upstream:
-        passthrough = await build_passthrough(upstream)
-        await session.run(lambda: open_sdk_assistant(build_voice_options(passthrough)))
+    # The deadline covers start-up only; it is lifted once the session runs.
+    with anyio.CancelScope(
+        deadline=anyio.current_time() + UPSTREAM_START_TIMEOUT_S
+    ) as startup:
+        async with open_upstream(
+            server_params(), confirmer, timeout=CONFIRM_TIMEOUT_S
+        ) as upstream:
+            passthrough = await build_passthrough(upstream)
+            startup.deadline = math.inf
+            await session.run(
+                lambda: open_sdk_assistant(build_voice_options(passthrough))
+            )
+    if startup.cancelled_caught:
+        raise TimeoutError(
+            f"server.py did not start within {UPSTREAM_START_TIMEOUT_S} s"
+        )
 
 
 def main() -> None:
@@ -240,7 +262,7 @@ def main() -> None:
     logging.basicConfig(format="%(levelname)s %(name)s: %(message)s")
     app = create_app(session, lambda: real_worker(session))
     print(f"Voice HUD at {ORIGIN}")
-    uvicorn.run(app, host=HOST, port=PORT)
+    uvicorn.run(app, **UVICORN_KWARGS)
 
 
 if __name__ == "__main__":
