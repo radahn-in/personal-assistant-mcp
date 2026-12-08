@@ -102,6 +102,7 @@ def test_gpu_load_failure_falls_back_to_cpu():
     )
     assert got is cpu
     assert len(warnings) == 1
+    assert warnings[0].startswith("GPU speech-to-text unavailable (")
     assert "using CPU" in warnings[0] and "no cuDNN" in warnings[0]
     assert "\n" not in warnings[0]
 
@@ -115,6 +116,8 @@ def test_gpu_warmup_failure_falls_back_to_cpu():
     )
     assert got is cpu
     assert len(warnings) == 1
+    assert warnings[0].startswith("GPU speech-to-text unavailable (")
+    assert "cublas missing" in warnings[0]
 
 
 def test_gpu_used_when_it_works():

@@ -154,5 +154,5 @@ def load_transcriber(
         return gpu
     except Exception as e:  # noqa: BLE001 - any GPU failure means use the CPU
         reason = " ".join(str(e).split()) or type(e).__name__
-        warn(f"GPU speech model unavailable ({reason}); using CPU")
+        warn(f"GPU speech-to-text unavailable ({reason}); using CPU")
         return load_cpu()
