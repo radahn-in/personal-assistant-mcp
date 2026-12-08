@@ -12,3 +12,6 @@ data/
 
 # Live-test voice recordings: personal, kept on this machine only
 tests/fixtures/*.wav
+
+# Design specs and plans: kept on this machine only
+docs/
