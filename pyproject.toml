@@ -24,3 +24,5 @@ dev = [
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]
+markers = ["live: starts Claude Code for real (uses your Claude login); run with -m live"]
+addopts = "-m 'not live'"
