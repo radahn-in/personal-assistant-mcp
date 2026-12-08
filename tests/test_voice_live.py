@@ -26,17 +26,25 @@ async def test_model_reaches_only_passthrough_tools():
     async with open_upstream(server.mcp, _never_asked) as upstream:
         options = build_options(await build_passthrough(upstream))
         async with ClaudeSDKClient(options=options) as client:
-            status = await client.get_mcp_status()
             await client.query("Reply with the single word: ok")
             init_tools: list[str] = []
+            init_servers: list[dict] = []
             async for message in client.receive_response():
                 if isinstance(message, SystemMessage) and message.subtype == "init":
                     init_tools = list(message.data.get("tools", []))
+                    init_servers = list(message.data.get("mcp_servers", []))
+            # Ask only after the session has started: before the first query the
+            # CLI has not registered in-process SDK servers yet and reports none.
+            status = await client.get_mcp_status()
 
     servers = status["mcpServers"]
     print("\nMCP servers:", [(s["name"], s.get("status")) for s in servers])
+    print("Init MCP servers:", init_servers)
     print("Session tools:", init_tools)
-    assert [s["name"] for s in servers] == [SERVER_NAME]
+    assert [(s["name"], s.get("status")) for s in servers] == [(SERVER_NAME, "connected")]
+    assert [(s["name"], s.get("status")) for s in init_servers] == [
+        (SERVER_NAME, "connected")
+    ]
     assert init_tools, "no init message with a tool list"
     prefix = f"mcp__{SERVER_NAME}__"
     assert all(name.startswith(prefix) for name in init_tools), init_tools
