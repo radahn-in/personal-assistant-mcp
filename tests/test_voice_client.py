@@ -66,3 +66,15 @@ async def test_unreachable_server_is_one_readable_line(monkeypatch):
     message = str(exit_info.value)
     assert message.startswith("Couldn't start the personal-assistant server")
     assert "\n" not in message
+
+
+def test_server_starts_with_this_python_not_uv_run():
+    """`uv run` can resolve or install packages first, which a first run could
+    spend inside the service's 60 s start-up limit. The voice client already
+    runs in the project's environment, so start server.py with the same Python."""
+    import sys
+
+    params = voice.test_client.server_params()
+    assert params.command == sys.executable
+    assert params.args == [str(voice.test_client.REPO_ROOT / "server.py")]
+    assert str(params.cwd) == str(voice.test_client.REPO_ROOT)
