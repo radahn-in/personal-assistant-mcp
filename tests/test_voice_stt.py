@@ -1,11 +1,9 @@
 """Speech-to-text checks: WAV decoding, clip and transcript sanity, GPU/CPU fallback."""
 
-import io
-import wave
-
 import numpy
 import pytest
 
+from tests.helpers import tone, wav
 from voice.stt import (
     Transcript,
     clip_problem,
@@ -13,23 +11,6 @@ from voice.stt import (
     load_transcriber,
     transcript_problem,
 )
-
-
-def wav(samples=None, *, rate=16_000, channels=1, sampwidth=2) -> bytes:
-    if samples is None:
-        samples = numpy.zeros(rate, numpy.int16)
-    buf = io.BytesIO()
-    with wave.open(buf, "wb") as w:
-        w.setnchannels(channels)
-        w.setsampwidth(sampwidth)
-        w.setframerate(rate)
-        w.writeframes(samples.tobytes() if sampwidth == 2 else bytes(len(samples)))
-    return buf.getvalue()
-
-
-def tone(seconds: float, amplitude: float = 0.5) -> numpy.ndarray:
-    t = numpy.arange(int(16_000 * seconds)) / 16_000
-    return (amplitude * numpy.sin(2 * numpy.pi * 440 * t)).astype(numpy.float32)
 
 
 def test_decode_wav_roundtrip():
