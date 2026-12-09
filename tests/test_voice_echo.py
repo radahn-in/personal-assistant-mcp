@@ -1,0 +1,50 @@
+"""Part 5: telling Jarvis's own words (heard through speakers) from a real interruption."""
+
+import pytest
+
+from voice.echo import is_echo, words
+
+REPLY = "You have the dentist tomorrow at 10, and nothing on Friday morning."
+
+
+@pytest.mark.parametrize("clip", ["and tomorrow?", "stop", "what about Friday"])
+def test_real_interruptions_pass(clip):
+    assert not is_echo(clip, [REPLY])
+
+
+@pytest.mark.parametrize(
+    "clip",
+    [
+        "You have",  # short, contiguous
+        "the dentist tomorrow at 10",  # long, all content words his
+        "You have the dentist tomorrow at 10 and nothing",
+    ],
+)
+def test_echo_fragments_dropped(clip):
+    assert is_echo(clip, [REPLY])
+
+
+def test_short_clip_needs_adjacent_words():
+    assert not is_echo("dentist Friday", [REPLY])  # both his, not adjacent
+
+
+def test_curly_apostrophe_matches():
+    assert words("I don’t") == ["i", "don't"]
+    assert is_echo("I don’t see", ["I don't see anything on Friday."])
+
+
+def test_stop_words_ignored_in_long_clips():
+    # Shares "and", "the", "at" with the reply, but its content words
+    # ("plumber", "house") are new: 0 % covered.
+    assert not is_echo("and the plumber at the house", [REPLY])
+
+
+def test_any_candidate_can_match():
+    fixed = "I need your OK in the terminal"
+    assert is_echo("I need your OK in the terminal", [REPLY, fixed])
+
+
+def test_empty_inputs():
+    assert not is_echo("", [REPLY])
+    assert not is_echo("...", [REPLY])
+    assert not is_echo("you have", [])
