@@ -128,7 +128,8 @@ def test_headphones_box_starts_off():
 
 def test_during_speech_sends_only_a_flag():
     script = voice_panel_script(page_html())
-    assert '"X-During-Speech": "1"' in script
+    assert '"X-During-Speech": earlyCut ? "early" : "1"' in script
+    assert const_number(script, "EARLY_CUT_MS") == 1000
     assert set(re.findall(r'"(X-[\w-]+)"', script)) == {"X-During-Speech"}
 
 
@@ -177,3 +178,9 @@ def test_tap_to_interrupt_sends_no_clip():
     script = voice_panel_script(page_html())
     assert const_number(script, "MIN_HOLD_MS") == 400
     assert "MIN_HOLD_MS" in function_body(script, "finishHold")
+
+
+def test_timing_line_never_shows_nan():
+    body = function_body(voice_panel_script(page_html()), "formatTimings")
+    assert '"—"' in body
+    assert "Number.isFinite" in body

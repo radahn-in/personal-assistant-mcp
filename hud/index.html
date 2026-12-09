@@ -590,6 +590,7 @@
         const SPEECH_CHECK_MS = 250; // backstop for a missing utterance onend
         const SPEECH_EMPTY_CHECKS = 3; // consecutive empty-queue checks before it counts
         const TONE_MS = 150; // the echo-drop beep: shorter than MIN_SPEECH_MS, so it can't start a clip
+        const EARLY_CUT_MS = 1000; // a cut-in this soon after he starts is "early" (on speakers, his own voice)
         const ECHO_LIMIT = 2; // echo drops in a row (counted by the server) before headphones mode goes off
 
         const CONFIRM_PHRASE = "I need your OK in the terminal";
@@ -845,15 +846,18 @@
             const wasSpeaking = detector.speaking;
             // Read before the push: a finished clip resets the detector.
             const duringSpeech = Boolean(detector.duringSpeech);
+            const earlyCut = Boolean(detector.earlyCut);
             const clip = detectorPush(detector, frame, mic.frameMs);
             if (clip) {
               const endOfSpeechMs = clip.endedOnSilence ? SILENCE_MS : null;
-              sendClip(clip, { duringSpeech, endOfSpeechMs });
+              sendClip(clip, { duringSpeech, earlyCut, endOfSpeechMs });
             } else if (detector.speaking && !wasSpeaking) {
               if (phase === "speaking") {
                 // Headphones mode: a voice while he speaks cuts him off. The
                 // server checks the clip isn't just him, heard on speakers.
                 detector.duringSpeech = true;
+                const started = currentTurn && currentTurn.startedAt;
+                detector.earlyCut = !started || performance.now() - started <= EARLY_CUT_MS;
                 interruptSpeech();
               }
               showStatus("listening... (hearing you)");
@@ -1152,10 +1156,11 @@
           return { outcome: "error", heard: null, reply: null, reason, conversation_reset: false };
         }
 
-        // `duringSpeech`: the clip began while he spoke. Only this flag is
-        // sent, never his words; the server compares with its own copy.
-        async function postTurn(body, contentType, { duringSpeech = false } = {}) {
-          const flag = duringSpeech ? { "X-During-Speech": "1" } : {};
+        // `duringSpeech`: the clip began while he spoke; `earlyCut`: within
+        // EARLY_CUT_MS of his voice starting. Only this token is sent, never
+        // his words; the server compares with its own copy.
+        async function postTurn(body, contentType, { duringSpeech = false, earlyCut = false } = {}) {
+          const flag = duringSpeech ? { "X-During-Speech": earlyCut ? "early" : "1" } : {};
           const headers = { "Content-Type": contentType, ...flag };
           try {
             const res = await fetch("/api/voice/turn", { method: "POST", headers, body });
@@ -1188,12 +1193,16 @@
         // the speech ends, unless it is interrupted (then this turn no longer
         // owns `currentTurn` and leaves the state alone).
         async function speakTurn(prepare, { onStart } = {}) {
-          const turn = { jarvisRow: null };
+          const turn = { jarvisRow: null, startedAt: null };
           currentTurn = turn;
           try {
             const { said, row } = prepare();
             turn.jarvisRow = row;
-            if (said) speak(said, { onStart });
+            const started = () => {
+              turn.startedAt = turn.startedAt || performance.now(); // for early cuts
+              if (onStart) onStart();
+            };
+            if (said) speak(said, { onStart: started });
             if (speeches.size) {
               setPhase("speaking");
               showStatus("speaking... (Space to interrupt)");
@@ -1225,11 +1234,14 @@
         function formatTimings({ endOfSpeechMs, roundTripMs, timings, speechStartMs }) {
           if (!timings) return null;
           const parts = [];
+          // null: the stage didn't run, so it's left out. Anything else that
+          // isn't a number (a missing value) shows as a dash.
           const add = (label, ms) => {
-            if (ms !== null && ms !== undefined) parts.push(label + Math.round(ms));
+            if (ms === null) return;
+            parts.push(label + (Number.isFinite(ms) ? Math.round(ms) : "—"));
           };
-          add("end-of-speech ", endOfSpeechMs);
-          if (timings.server_ms !== null) add("upload ", Math.max(0, roundTripMs - timings.server_ms));
+          add("end-of-speech ", endOfSpeechMs ?? null);
+          add("upload ", Math.max(0, roundTripMs - timings.server_ms));
           add("whisper ", timings.whisper_ms);
           add("model+tools (incl. y/N wait) ", timings.model_ms);
           add("speech starts ", speechStartMs);
