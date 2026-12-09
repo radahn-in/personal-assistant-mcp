@@ -29,7 +29,7 @@ def test_short_clip_needs_adjacent_words():
 
 
 def test_curly_apostrophe_matches():
-    assert words("I don’t") == ["i", "don't"]
+    assert words("I don’t") == ["i", "do", "not"]
     assert is_echo("I don’t see", ["I don't see anything on Friday."])
 
 
@@ -48,3 +48,27 @@ def test_empty_inputs():
     assert not is_echo("", [REPLY])
     assert not is_echo("...", [REPLY])
     assert not is_echo("you have", [])
+
+
+# --- after the early review --------------------------------------------------
+
+
+def test_quoted_title_echo_is_dropped():
+    assert words("‘Call mom’ 'x'") == ["call", "mom", "x"]
+    assert is_echo(
+        "I added call mom to your tasks", ["I added ‘Call mom’ to your tasks."]
+    )
+
+
+@pytest.mark.parametrize(
+    ("clip", "spoken"),
+    [
+        ("tomorrow at ten", "You have the dentist tomorrow at 10."),
+        ("okay you have", "OK, you have two tasks."),
+        ("I have added", "I've added it."),
+        ("you do not have", "You don't have anything."),
+        ("You have. Thank you.", "You have two tasks."),
+    ],
+)
+def test_whisper_spelling_differences_still_match(clip, spoken):
+    assert is_echo(clip, [spoken])

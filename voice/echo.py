@@ -44,6 +44,9 @@ STOP_WORDS = frozenset(
         "your",
         "i",
         "i'm",
+        "am",
+        "will",
+        "would",
         "me",
         "my",
         "we",
@@ -66,10 +69,55 @@ STOP_WORDS = frozenset(
 )
 
 
+# Whisper and the reply often spell the same speech differently.
+NUMBER_WORDS = {
+    w: str(n)
+    for n, w in enumerate(
+        ["zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen", "seventeen", "eighteen", "nineteen", "twenty"]
+    )
+} | {"thirty": "30", "forty": "40", "fifty": "50"}
+SPELLINGS = {"ok": "okay", "can't": "can not", "won't": "will not"}
+SUFFIXES = (
+    ("n't", " not"),
+    ("'re", " are"),
+    ("'ve", " have"),
+    ("'ll", " will"),
+    ("'d", " would"),
+    ("'m", " am"),
+)
+
+
+def _canonical(word: str) -> list[str]:
+    word = word.strip("'")
+    word = SPELLINGS.get(word, word)
+    for suffix, expansion in SUFFIXES:
+        if word.endswith(suffix) and len(word) > len(suffix):
+            word = word[: -len(suffix)] + expansion
+            break
+    return [NUMBER_WORDS.get(w, w) for w in word.split()]
+
+
+def _drop_thanks(ws: list[str]) -> list[str]:
+    """Whisper's favourite invention, "Thank you", tacked onto a clip."""
+    out: list[str] = []
+    i = 0
+    while i < len(ws):
+        if ws[i] == "thanks":
+            i += 1
+        elif ws[i] == "thank" and i + 1 < len(ws) and ws[i + 1] == "you":
+            i += 2
+        else:
+            out.append(ws[i])
+            i += 1
+    return out
+
+
 def words(text: str) -> list[str]:
-    """Lowercase words: letters, digits and apostrophes (curly ones included)."""
-    text = text.replace("’", "'").replace("‘", "'").lower()
-    return re.findall(r"[a-z0-9']+", text)
+    """Lowercase words in one spelling: letters, digits and inner apostrophes;
+    curly quotes, contractions, "OK" and number words (up to fifty) unified."""
+    text = text.replace("\u2019", "'").replace("\u2018", "'").lower()
+    out = [w for raw in re.findall(r"[a-z0-9']+", text) for w in _canonical(raw)]
+    return _drop_thanks([w for w in out if w])
 
 
 def _contiguous(needle: list[str], haystack: list[str]) -> bool:

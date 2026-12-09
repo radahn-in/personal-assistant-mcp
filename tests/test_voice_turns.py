@@ -587,3 +587,15 @@ async def test_busy_has_no_timings():
         release.set()
     assert busy.outcome == "busy"
     assert busy.timings is None
+
+
+async def test_echo_of_error_followed_by_reset_phrase():
+    transcriber = FakeTranscriber()
+    open_fake = FakeOpener(FakeAssistant(block=anyio.Event()))
+    session = VoiceSession(transcriber, turn_timeout=0.05)
+    async with running(session, open_fake):
+        lost = await session.submit_text("hi")
+        hears(transcriber, "timed out I lost the thread")
+        echo = await session.submit_audio(tone_wav(), during_speech=True)
+    assert lost.conversation_reset
+    assert (echo.outcome, echo.reason) == ("dropped", "sounded like Jarvis")

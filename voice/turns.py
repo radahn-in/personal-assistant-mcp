@@ -164,12 +164,15 @@ async def open_sdk_assistant(
 def _spoken_for(result: TurnResult) -> str | None:
     """What the page reads aloud for a result (as `spokenFor` in the page),
     or None if it says nothing."""
-    if result.outcome == "reply":
-        return result.reply or None
+    parts = []
+    if result.outcome == "reply" and result.reply:
+        parts.append(result.reply)
     if result.outcome == "error":
         reason = result.reason or "unknown"
-        return ERROR_PHRASES.get(reason, "Voice error: " + reason)
-    return None
+        parts.append(ERROR_PHRASES.get(reason, "Voice error: " + reason))
+    if result.conversation_reset:
+        parts.append(RESET_PHRASE)
+    return ". ".join(parts) or None
 
 
 @dataclass
