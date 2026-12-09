@@ -410,3 +410,17 @@ def test_status_history_carries_timings():
         history = client.get("/api/voice/status").json()["history"]
     assert isinstance(history[-1]["timings"], dict)
     assert isinstance(history[-1]["timings"]["server_ms"], int)
+
+
+@pytest.mark.parametrize(("value", "early"), [("1", False), ("early", True)])
+def test_during_speech_header_values(value, early):
+    fake = FakeOpener(FakeAssistant(reply="Okay, want me to add it?"))
+    with serving(fake) as (client, session, _):
+        client.post("/api/voice/turn", json={"text": "remind me"}, headers=GOOD)
+        session._transcriber.transcript = Transcript("Yeah", (0.1,))
+        body = client.post(
+            "/api/voice/turn",
+            content=tone_wav(),
+            headers={**GOOD, "content-type": "audio/wav", "x-during-speech": value},
+        ).json()
+    assert (body["outcome"] == "dropped") is early

@@ -30,7 +30,7 @@ from claude_agent_sdk import (
     TextBlock,
 )
 
-from voice.echo import is_echo
+from voice.echo import is_echo, words
 from voice.stt import Transcriber, clip_problem, decode_wav, transcript_problem
 
 log = logging.getLogger(__name__)
@@ -55,6 +55,11 @@ ERROR_PHRASES = {
     WENT_WRONG: "I couldn't reach Claude: something went wrong; details in the terminal",
 }
 FIXED_PHRASES = (CONFIRM_PHRASE, RESET_PHRASE, *ERROR_PHRASES.values())
+
+EARLY_CUT_MAX_WORDS = 2
+"""An early cut this short is treated as Jarvis even if it doesn't match: on
+speakers Whisper can mishear his first word ("Okay" as "Yeah"), and that must
+never reach Claude as the user's answer to his question."""
 
 OPEN_TIMEOUT_S = 60.0
 """How long starting a conversation may take before the worker gives up."""
@@ -82,9 +87,10 @@ class TurnResult:
     # model_ms (includes tools and any y/N wait), server_ms (submit to done).
     # None for a stage that didn't run; the whole dict is None if refused.
     timings: dict[str, int | None] | None = None
-    # Turns in a row the worker dropped as Jarvis's own echo, this one
-    # included; any other served result resets it. The page turns headphones
-    # mode off at 2.
+    # Early cuts (a voice within 1 s of his starting) dropped as his own echo,
+    # since the last cut-in that went through to Claude. Other turns leave it
+    # alone. On speakers his voice cuts him that early on every reply, so the
+    # page turns headphones mode off at 2.
     echo_streak: int = 0
     at: str = field(default_factory=_now)
 
@@ -184,6 +190,7 @@ class _Job:
     kind: Literal["audio", "text", "reset"]
     payload: bytes | str | None = None
     during_speech: bool = False  # recorded while the page was speaking
+    early_cut: bool = False  # ...and it cut him off within 1 s of his starting
     timings: dict[str, int | None] = field(
         default_factory=lambda: dict.fromkeys(("whisper_ms", "model_ms", "server_ms"))
     )
@@ -259,7 +266,7 @@ class VoiceSession:
                             job.result = await self._serve(job, conversation)
                             if isinstance(job.result, TurnResult):
                                 job.result.timings = job.timings
-                                self._count_echo(job.result)
+                                self._count_echo(job, job.result)
                         finally:
                             if job.result is not None:
                                 self._finish(job)
@@ -289,7 +296,7 @@ class VoiceSession:
                 )
             if isinstance(heard, TurnResult):
                 return heard
-            if job.during_speech and is_echo(heard, self._spoken_texts()):
+            if job.during_speech and self._sounds_like_jarvis(heard, job.early_cut):
                 return TurnResult("dropped", heard=heard, reason=ECHO)
             assert conversation.assistant is not None
             self._state = "thinking"
@@ -344,9 +351,16 @@ class VoiceSession:
             return TurnResult("dropped", heard=heard, reason=problem)
         return heard
 
-    def _count_echo(self, result: TurnResult) -> None:
-        echo = result.outcome == "dropped" and result.reason == ECHO
-        self._echo_streak = self._echo_streak + 1 if echo else 0
+    def _sounds_like_jarvis(self, heard: str, early_cut: bool) -> bool:
+        if early_cut and len(words(heard)) <= EARLY_CUT_MAX_WORDS:
+            return True
+        return is_echo(heard, self._spoken_texts())
+
+    def _count_echo(self, job: _Job, result: TurnResult) -> None:
+        if job.early_cut and result.reason == ECHO:
+            self._echo_streak += 1
+        elif job.during_speech and result.outcome in ("reply", "error"):
+            self._echo_streak = 0  # a cut-in went through: not speakers
         result.echo_streak = self._echo_streak
 
     def _spoken_texts(self) -> list[str]:
@@ -405,11 +419,13 @@ class VoiceSession:
         return None
 
     async def submit_audio(
-        self, wav: bytes, *, during_speech: bool = False
+        self, wav: bytes, *, during_speech: bool = False, early_cut: bool = False
     ) -> TurnResult:
         """`during_speech`: the clip began while the page was speaking, so it
-        is dropped if it sounds like Jarvis himself (see `voice.echo`)."""
-        result = await self._submit(_Job("audio", wav, during_speech=during_speech))
+        is dropped if it sounds like Jarvis himself (see `voice.echo`).
+        `early_cut`: it cut him off within 1 s of his starting."""
+        job = _Job("audio", wav, during_speech=during_speech, early_cut=early_cut)
+        result = await self._submit(job)
         assert isinstance(result, TurnResult)
         return result
 
