@@ -310,6 +310,12 @@
           <label class="voice-hint">
             Continuous: <input type="checkbox" id="voice-continuous" />
           </label>
+          <label
+            class="voice-hint"
+            title="Continuous mode keeps listening while Jarvis speaks, so your voice cuts him off. Only with headphones."
+          >
+            Headphones: <input type="checkbox" id="voice-headphones" autocomplete="off" />
+          </label>
         </div>
         <div class="voice-row">
           <span id="voice-status">status: connecting...</span>
@@ -582,12 +588,18 @@
         const RESUME_MAX_FAILED_POLLS = 20; // ~10 s of failed polls after a reload: give up and unlock
         const SPEECH_CHECK_MS = 250; // backstop for a missing utterance onend
         const SPEECH_EMPTY_CHECKS = 3; // consecutive empty-queue checks before it counts
+        const TONE_MS = 150; // the echo-drop beep: shorter than MIN_SPEECH_MS, so it can't start a clip
+        const ECHO_LIMIT = 2; // echo drops in a row (counted by the server) before headphones mode goes off
 
         const CONFIRM_PHRASE = "I need your OK in the terminal";
         const RESET_PHRASE = "I lost the thread and started a new conversation";
         const NO_VOICE_NOTE = "No local voice found; replies are shown, not spoken";
         const NOT_RUNNING = "Voice service not running (python -m voice.service)";
         const FINISH_FIRST = "finish this turn first";
+        const ECHO_REASON = "sounded like Jarvis"; // voice/turns.py ECHO
+        // Shown, never spoken: speaking it would be one more thing to echo.
+        const ECHO_NOTE = "didn't catch that, it sounded like me; say it again";
+        const SPEAKERS_NOTE = "sounds like speakers; headphones mode off";
         // Reasons from voice/turns.py and the phrase spoken for each.
         const ERROR_PHRASES = {
           "usage limit reached": "I couldn't reach Claude: usage limit reached",
@@ -602,6 +614,7 @@
 
         const holdBtn = document.getElementById("voice-hold");
         const continuousBox = document.getElementById("voice-continuous");
+        const headphonesBox = document.getElementById("voice-headphones");
         const statusEl = document.getElementById("voice-status");
         const questionEl = document.getElementById("voice-question");
         const form = document.getElementById("voice-form");
@@ -801,9 +814,15 @@
           return mic;
         }
 
-        // The mic only hears while no turn is out or being spoken.
+        function headphonesOn() {
+          return continuousBox.checked && headphonesBox.checked;
+        }
+
+        // The mic hears while no turn is out; while he speaks only in
+        // headphones mode (on speakers it would hear him).
         function micIsOpen() {
-          return mic !== null && !disabled && phase === "idle";
+          if (mic === null || disabled) return false;
+          return phase === "idle" || (phase === "speaking" && headphonesOn());
         }
 
         function applyMicGate() {
@@ -822,17 +841,40 @@
             if (recording.ms >= MAX_CLIP_MS) finishHold();
           } else if (continuousBox.checked) {
             const wasSpeaking = detector.speaking;
+            // Read before the push: a finished clip resets the detector.
+            const duringSpeech = Boolean(detector.duringSpeech);
             const clip = detectorPush(detector, frame, mic.frameMs);
-            if (clip) sendClip(clip);
-            else if (detector.speaking && !wasSpeaking) showStatus("listening... (hearing you)");
+            if (clip) {
+              sendClip(clip, { duringSpeech });
+            } else if (detector.speaking && !wasSpeaking) {
+              if (phase === "speaking") {
+                // Headphones mode: a voice while he speaks cuts him off. The
+                // server checks the clip isn't just him, heard on speakers.
+                detector.duringSpeech = true;
+                interruptSpeech();
+              }
+              showStatus("listening... (hearing you)");
+            }
           }
         }
 
-        function sendClip(frames) {
+        function sendClip(frames, options = {}) {
           if (!frames.length || !mic) return;
           const samples = resample(concatFrames(frames), mic.ctx.sampleRate, TARGET_RATE);
           const wav = encodeWav(samples, TARGET_RATE);
-          runTurn(new Blob([wav], { type: "audio/wav" }), "audio/wav");
+          runTurn(new Blob([wav], { type: "audio/wav" }), "audio/wav", options);
+        }
+
+        // A short beep through the mic's audio context: a clip was dropped.
+        function playTone() {
+          if (!mic) return;
+          const osc = mic.ctx.createOscillator();
+          const gain = mic.ctx.createGain();
+          osc.frequency.value = 660;
+          gain.gain.value = 0.1;
+          osc.connect(gain).connect(mic.ctx.destination);
+          osc.start();
+          osc.stop(mic.ctx.currentTime + TONE_MS / 1000);
         }
 
         // --- hold to talk -----------------------------------------------------
@@ -907,6 +949,8 @@
 
         continuousBox.addEventListener("change", async () => {
           detector = newDetector();
+          if (!continuousBox.checked) headphonesBox.checked = false;
+          applyMicGate();
           updateControls();
           if (continuousBox.checked) {
             try {
@@ -919,6 +963,11 @@
             }
           }
           if (phase === "idle") showIdle();
+        });
+
+        headphonesBox.addEventListener("change", () => {
+          if (headphonesBox.checked && noteEl.textContent === SPEAKERS_NOTE) noteEl.textContent = "";
+          applyMicGate();
         });
 
         // --- speaking ---------------------------------------------------------
@@ -1027,6 +1076,10 @@
           if (result.outcome === "reply") {
             logLine("you (heard): " + (result.heard || ""), "voice-you");
             jarvisRow = logLine("jarvis: " + (result.reply || ""), "voice-jarvis");
+          } else if (result.reason === ECHO_REASON) {
+            let text = ECHO_NOTE;
+            if (result.heard) text += ' (heard: "' + result.heard + '")';
+            logLine(text, "voice-dimmed");
           } else if (result.outcome === "dropped" || result.outcome === "busy") {
             let text = "dropped: " + (result.reason || "");
             if (result.heard) text += ' (heard: "' + result.heard + '")';
@@ -1090,13 +1143,13 @@
           return { outcome: "error", heard: null, reply: null, reason, conversation_reset: false };
         }
 
-        async function postTurn(body, contentType) {
+        // `duringSpeech`: the clip began while he spoke. Only this flag is
+        // sent, never his words; the server compares with its own copy.
+        async function postTurn(body, contentType, { duringSpeech = false } = {}) {
+          const flag = duringSpeech ? { "X-During-Speech": "1" } : {};
+          const headers = { "Content-Type": contentType, ...flag };
           try {
-            const res = await fetch("/api/voice/turn", {
-              method: "POST",
-              headers: { "Content-Type": contentType },
-              body,
-            });
+            const res = await fetch("/api/voice/turn", { method: "POST", headers, body });
             if (res.status === 200 || res.status === 409) return await res.json();
             return localError("request refused (HTTP " + res.status + ")");
           } catch {
@@ -1114,6 +1167,7 @@
           // Enabled while he speaks, in either mode: a press cuts him off.
           holdBtn.disabled =
             disabled || phase === "out" || (phase === "idle" && continuousBox.checked);
+          headphonesBox.disabled = disabled || !continuousBox.checked;
           textBox.disabled = disabled || phase !== "idle";
           sendBtn.disabled = disabled || phase !== "idle";
           continuousBox.disabled = disabled;
@@ -1147,7 +1201,18 @@
 
         // One turn: the mic stays closed from here until the response is in
         // and anything said about it has finished or been cut off.
-        async function runTurn(body, contentType) {
+        // Echo drops get a beep (the note is in the log). Two in a row means
+        // he's coming out of speakers: headphones mode goes off.
+        function onEchoCheck(result) {
+          if (result.reason === ECHO_REASON) playTone();
+          if (result.echo_streak >= ECHO_LIMIT && headphonesBox.checked) {
+            headphonesBox.checked = false;
+            noteEl.textContent = SPEAKERS_NOTE;
+            applyMicGate();
+          }
+        }
+
+        async function runTurn(body, contentType, options = {}) {
           if (phase !== "idle" || disabled) return;
           setPhase("out");
           showStatus("sending...");
@@ -1155,12 +1220,13 @@
           pollTurnStatus(turn);
           let result;
           try {
-            result = await postTurn(body, contentType);
+            result = await postTurn(body, contentType, options);
           } finally {
             turn.polling = false;
             awaitingOk = false;
           }
           showQuestion(null);
+          onEchoCheck(result);
           await speakTurn(() => ({ said: spokenFor(result), row: logResult(result) }));
         }
 
@@ -1196,12 +1262,15 @@
         function disablePanel(message) {
           disabled = true;
           continuousBox.checked = false;
+          headphonesBox.checked = false;
           applyMicGate();
           updateControls();
           showStatus(message);
         }
 
         async function initVoicePanel() {
+          // Never remembered: browsers restore checkboxes on reload.
+          headphonesBox.checked = false;
           updateControls();
           let res;
           try {

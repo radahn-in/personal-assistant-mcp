@@ -61,7 +61,6 @@ def test_page_phrases_match_server():
         assert phrase in script, phrase
 
 
-@pytest.mark.xfail(strict=True, reason="the page learns ECHO in Task 5")
 def test_page_knows_echo_reason():
     assert ECHO in voice_panel_script(page_html())
 
@@ -107,3 +106,44 @@ def test_new_conversation_stops_speech_first():
 
 def test_no_turnout_left():
     assert "turnOut" not in voice_panel_script(page_html())
+
+
+# --- Part 5: headphones mode -------------------------------------------------
+
+
+def const_number(script: str, name: str) -> int:
+    match = re.search(rf"const {name} = (\d+);", script)
+    assert match, name
+    return int(match.group(1))
+
+
+def test_headphones_box_starts_off():
+    html = page_html()
+    box = re.search(r'<input[^>]*id="voice-headphones"[^>]*>', html)
+    assert box and 'autocomplete="off"' in box.group(0)
+    script = voice_panel_script(html)
+    init = function_body(script, "initVoicePanel")
+    assert "headphonesBox.checked = false" in init
+    for storage in ("localStorage", "sessionStorage", "indexedDB"):
+        assert storage not in html
+
+
+def test_during_speech_sends_only_a_flag():
+    script = voice_panel_script(page_html())
+    assert '"X-During-Speech": "1"' in script
+    assert set(re.findall(r'"(X-[\w-]+)"', script)) == {"X-During-Speech"}
+
+
+def test_speakers_auto_off_reads_server_streak():
+    script = voice_panel_script(page_html())
+    assert const_number(script, "ECHO_LIMIT") == 2
+    assert "result.echo_streak >= ECHO_LIMIT" in script
+    assert "sounds like speakers; headphones mode off" in script
+
+
+def test_echo_drop_is_shown_with_a_tone_not_spoken():
+    script = voice_panel_script(page_html())
+    assert "didn't catch that, it sounded like me; say it again" in script
+    assert "speak(ECHO_NOTE" not in script
+    # Shorter than the onset the detector needs, so the tone can't start a clip.
+    assert const_number(script, "TONE_MS") < const_number(script, "MIN_SPEECH_MS")
