@@ -29,6 +29,7 @@ from claude_agent_sdk import (
     TextBlock,
 )
 
+from voice.echo import is_echo
 from voice.stt import Transcriber, clip_problem, decode_wav, transcript_problem
 
 log = logging.getLogger(__name__)
@@ -42,6 +43,17 @@ TIMED_OUT = "timed out"
 USAGE_LIMIT = "usage limit reached"
 WENT_WRONG = "something went wrong; details in the terminal"
 STOPPED = "voice service stopped; restart it"
+ECHO = "sounded like Jarvis"
+
+# What the HUD page says aloud besides replies; it keeps identical copies
+# (tests/test_hud_page.py checks). The echo filter compares against these.
+CONFIRM_PHRASE = "I need your OK in the terminal"
+RESET_PHRASE = "I lost the thread and started a new conversation"
+ERROR_PHRASES = {
+    USAGE_LIMIT: "I couldn't reach Claude: usage limit reached",
+    WENT_WRONG: "I couldn't reach Claude: something went wrong; details in the terminal",
+}
+FIXED_PHRASES = (CONFIRM_PHRASE, RESET_PHRASE, *ERROR_PHRASES.values())
 
 OPEN_TIMEOUT_S = 60.0
 """How long starting a conversation may take before the worker gives up."""
@@ -140,10 +152,22 @@ async def open_sdk_assistant(
         yield SdkAssistant(client)
 
 
+def _spoken_for(result: TurnResult) -> str | None:
+    """What the page reads aloud for a result (as `spokenFor` in the page),
+    or None if it says nothing."""
+    if result.outcome == "reply":
+        return result.reply or None
+    if result.outcome == "error":
+        reason = result.reason or "unknown"
+        return ERROR_PHRASES.get(reason, "Voice error: " + reason)
+    return None
+
+
 @dataclass
 class _Job:
     kind: Literal["audio", "text", "reset"]
     payload: bytes | str | None = None
+    during_speech: bool = False  # recorded while the page was speaking
     done: anyio.Event = field(default_factory=anyio.Event)
     result: TurnResult | bool | None = None
 
@@ -199,6 +223,7 @@ class VoiceSession:
         self._job: _Job | None = None
         self._state = "idle"
         self._question: str | None = None
+        self._last_spoken: str | None = None  # what the page last read aloud
 
     # --- the worker ---------------------------------------------------------
 
@@ -227,6 +252,7 @@ class VoiceSession:
     async def _serve(self, job: _Job, conversation: _Conversation) -> TurnResult | bool:
         if job.kind == "reset":
             await conversation.rebuild()
+            self._last_spoken = None
             return True
         heard: str | TurnResult | None = None
         try:
@@ -240,6 +266,8 @@ class VoiceSession:
                 )
             if isinstance(heard, TurnResult):
                 return heard
+            if job.during_speech and is_echo(heard, self._spoken_texts()):
+                return TurnResult("dropped", heard=heard, reason=ECHO)
             assert conversation.assistant is not None
             self._state = "thinking"
             try:
@@ -287,10 +315,21 @@ class VoiceSession:
             return TurnResult("dropped", heard=heard, reason=problem)
         return heard
 
+    def _spoken_texts(self) -> list[str]:
+        """What the page may have been saying: the last thing it read aloud
+        (none on the first turn or after a reset), plus its fixed lines."""
+        texts = list(FIXED_PHRASES)
+        if self._last_spoken:
+            texts.insert(0, self._last_spoken)
+        return texts
+
     def _finish(self, job: _Job) -> None:
         """End a job: record it, free the session, wake the caller."""
         if isinstance(job.result, TurnResult):
             self._history.append(job.result)
+            spoken = _spoken_for(job.result)
+            if spoken is not None:
+                self._last_spoken = spoken
         self._busy = False
         self._state = "idle"
         self._question = None
@@ -328,8 +367,12 @@ class VoiceSession:
             return TurnResult("busy", reason=BUSY)
         return None
 
-    async def submit_audio(self, wav: bytes) -> TurnResult:
-        result = await self._submit(_Job("audio", wav))
+    async def submit_audio(
+        self, wav: bytes, *, during_speech: bool = False
+    ) -> TurnResult:
+        """`during_speech`: the clip began while the page was speaking, so it
+        is dropped if it sounds like Jarvis himself (see `voice.echo`)."""
+        result = await self._submit(_Job("audio", wav, during_speech=during_speech))
         assert isinstance(result, TurnResult)
         return result
 

@@ -163,7 +163,11 @@ def _routes(session: VoiceSession) -> list[Route]:
     async def turn(request: Request) -> JSONResponse | PlainTextResponse:
         media_type = _media_type(request)
         if media_type == "audio/wav":
-            return _turn_response(await session.submit_audio(await request.body()))
+            during_speech = request.headers.get("x-during-speech") == "1"
+            result = await session.submit_audio(
+                await request.body(), during_speech=during_speech
+            )
+            return _turn_response(result)
         if media_type != "application/json":
             return PlainTextResponse("send audio/wav or application/json", 415)
         try:

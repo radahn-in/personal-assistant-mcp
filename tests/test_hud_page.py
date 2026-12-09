@@ -3,6 +3,10 @@
 import re
 from pathlib import Path
 
+import pytest
+
+from voice.turns import ECHO, FIXED_PHRASES
+
 PAGE = Path(__file__).resolve().parent.parent / "hud" / "index.html"
 
 
@@ -13,7 +17,7 @@ def page_html() -> str:
 def voice_panel_script(html: str) -> str:
     """The body of the page's `<script id="voice-panel">` block."""
     match = re.search(r'<script id="voice-panel">(.*?)</script>', html, re.DOTALL)
-    assert match, "no <script id=\"voice-panel\"> block"
+    assert match, 'no <script id="voice-panel"> block'
     return match.group(1)
 
 
@@ -48,3 +52,15 @@ def test_page_never_parses_data_as_html():
     assert all(value.strip() == '""' for value in assigned), assigned
     for sink in ("outerHTML", "insertAdjacentHTML", "document.write", "DOMParser"):
         assert sink not in html, sink
+
+
+def test_page_phrases_match_server():
+    """The echo filter compares against the server's copy of the page's lines."""
+    script = voice_panel_script(page_html())
+    for phrase in FIXED_PHRASES:
+        assert phrase in script, phrase
+
+
+@pytest.mark.xfail(strict=True, reason="the page learns ECHO in Task 5")
+def test_page_knows_echo_reason():
+    assert ECHO in voice_panel_script(page_html())
