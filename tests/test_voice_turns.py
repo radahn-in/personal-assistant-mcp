@@ -535,3 +535,55 @@ async def test_after_reset_only_fixed_phrases_count():
         fixed = await session.submit_audio(tone_wav(), during_speech=True)
     assert old.outcome == "reply"
     assert (fixed.outcome, fixed.reason) == ("dropped", "sounded like Jarvis")
+
+
+# --- timings (Part 5) --------------------------------------------------------
+
+
+class SlowAssistant(FakeAssistant):
+    async def ask(self, text: str) -> str:
+        await anyio.sleep(0.05)
+        return await super().ask(text)
+
+
+async def test_timings_for_audio_reply():
+    session = VoiceSession(FakeTranscriber())
+    async with running(session, FakeOpener(SlowAssistant())):
+        result = await session.submit_audio(tone_wav())
+    t = result.timings
+    assert all(isinstance(t[k], int) for k in ("whisper_ms", "model_ms", "server_ms"))
+    assert t["model_ms"] >= 50
+    assert t["server_ms"] >= t["model_ms"] + t["whisper_ms"]
+
+
+async def test_timings_for_text_turn():
+    session = VoiceSession(FakeTranscriber())
+    async with running(session, FakeOpener()):
+        result = await session.submit_text("hi")
+    assert result.timings["whisper_ms"] is None
+    assert isinstance(result.timings["model_ms"], int)
+
+
+async def test_timings_for_dropped_clips():
+    transcriber = FakeTranscriber("I need your OK in the terminal")
+    session = VoiceSession(transcriber)
+    async with running(session, FakeOpener()):
+        quiet = await session.submit_audio(wav(numpy.zeros(16_000, numpy.int16)))
+        echo = await session.submit_audio(tone_wav(), during_speech=True)
+    assert quiet.timings["whisper_ms"] is None and quiet.timings["model_ms"] is None
+    assert echo.reason == "sounded like Jarvis"
+    assert isinstance(echo.timings["whisper_ms"], int)
+    assert echo.timings["model_ms"] is None
+
+
+async def test_busy_has_no_timings():
+    release = anyio.Event()
+    open_fake = FakeOpener(FakeAssistant(block=release))
+    session = VoiceSession(FakeTranscriber())
+    async with running(session, open_fake), anyio.create_task_group() as tg:
+        tg.start_soon(session.submit_text, "first")
+        await wait_until(lambda: open_fake.assistant.asked == ["first"])
+        busy = await session.submit_text("second")
+        release.set()
+    assert busy.outcome == "busy"
+    assert busy.timings is None

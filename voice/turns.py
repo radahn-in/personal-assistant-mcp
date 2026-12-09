@@ -11,6 +11,7 @@ and the result still lands in the history.
 """
 
 import logging
+import time
 from collections import deque
 from collections.abc import AsyncIterator, Callable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
@@ -62,6 +63,10 @@ CLOSE_TIMEOUT_S = 10.0
 """How long to wait for a stuck conversation to shut down before moving on."""
 
 
+def _ms_since(started: float) -> int:
+    return round((time.monotonic() - started) * 1000)
+
+
 def _now() -> str:
     return datetime.now(UTC).isoformat()
 
@@ -73,6 +78,10 @@ class TurnResult:
     reply: str | None = None
     reason: str | None = None
     conversation_reset: bool = False
+    # Whole milliseconds per stage, on turns the worker served: whisper_ms,
+    # model_ms (includes tools and any y/N wait), server_ms (submit to done).
+    # None for a stage that didn't run; the whole dict is None if refused.
+    timings: dict[str, int | None] | None = None
     at: str = field(default_factory=_now)
 
     def to_json(self) -> dict:
@@ -168,6 +177,9 @@ class _Job:
     kind: Literal["audio", "text", "reset"]
     payload: bytes | str | None = None
     during_speech: bool = False  # recorded while the page was speaking
+    timings: dict[str, int | None] = field(
+        default_factory=lambda: dict.fromkeys(("whisper_ms", "model_ms", "server_ms"))
+    )
     done: anyio.Event = field(default_factory=anyio.Event)
     result: TurnResult | bool | None = None
 
@@ -237,6 +249,8 @@ class VoiceSession:
                     async for job in self._receive:
                         try:
                             job.result = await self._serve(job, conversation)
+                            if isinstance(job.result, TurnResult):
+                                job.result.timings = job.timings
                         finally:
                             if job.result is not None:
                                 self._finish(job)
@@ -258,7 +272,7 @@ class VoiceSession:
         try:
             if job.kind == "audio":
                 assert isinstance(job.payload, bytes)
-                heard = await self._listen(job.payload)
+                heard = await self._listen(job.payload, job)
             else:
                 assert isinstance(job.payload, str)
                 heard = job.payload.strip() or TurnResult(
@@ -271,8 +285,12 @@ class VoiceSession:
             assert conversation.assistant is not None
             self._state = "thinking"
             try:
-                with anyio.fail_after(self._turn_timeout):
-                    reply = await conversation.assistant.ask(heard)
+                started = time.monotonic()
+                try:
+                    with anyio.fail_after(self._turn_timeout):
+                        reply = await conversation.assistant.ask(heard)
+                finally:
+                    job.timings["model_ms"] = _ms_since(started)
                 return TurnResult("reply", heard=heard, reply=reply)
             except TimeoutError:
                 log.exception("voice turn timed out; starting a new conversation")
@@ -296,7 +314,7 @@ class VoiceSession:
         lost.conversation_reset = True
         return lost
 
-    async def _listen(self, wav: bytes) -> str | TurnResult:
+    async def _listen(self, wav: bytes, job: _Job) -> str | TurnResult:
         """The transcript to send, or why the clip was dropped."""
         try:
             samples = decode_wav(wav)
@@ -306,9 +324,11 @@ class VoiceSession:
         if problem:
             return TurnResult("dropped", reason=problem)
         self._state = "transcribing"
+        started = time.monotonic()
         transcript = await anyio.to_thread.run_sync(
             self._transcriber.transcribe, samples
         )
+        job.timings["whisper_ms"] = _ms_since(started)
         heard = transcript.text.strip()
         problem = transcript_problem(transcript)
         if problem:
@@ -347,6 +367,7 @@ class VoiceSession:
                 return False
             self._history.append(refused)
             return refused
+        started = time.monotonic()
         self._busy = True
         self._job = job
         try:
@@ -357,6 +378,8 @@ class VoiceSession:
         # Waiting is all a caller does: if it's cancelled, the turn goes on.
         await job.done.wait()
         assert job.result is not None
+        if isinstance(job.result, TurnResult) and job.result.timings is not None:
+            job.result.timings["server_ms"] = _ms_since(started)
         return job.result
 
     def _refusal(self) -> TurnResult | None:

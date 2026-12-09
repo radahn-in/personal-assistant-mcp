@@ -402,3 +402,11 @@ def test_during_speech_header_ignored_on_text_turn():
         )
     assert response.json()["outcome"] == "reply"
     assert fake.assistant.asked == ["I need your OK in the terminal"]
+
+
+def test_status_history_carries_timings():
+    with serving() as (client, _, _):
+        client.post("/api/voice/turn", json={"text": "hi"}, headers=GOOD)
+        history = client.get("/api/voice/status").json()["history"]
+    assert isinstance(history[-1]["timings"], dict)
+    assert isinstance(history[-1]["timings"]["server_ms"], int)
