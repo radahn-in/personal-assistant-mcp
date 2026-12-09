@@ -721,6 +721,7 @@
           d.silentMs = loud ? 0 : d.silentMs + frameMs;
           if (d.silentMs >= SILENCE_MS || d.clipMs >= MAX_CLIP_MS) {
             const clip = d.clip;
+            clip.endedOnSilence = d.silentMs >= SILENCE_MS; // for the timing line
             Object.assign(d, newDetector());
             return clip;
           }
@@ -845,7 +846,8 @@
             const duringSpeech = Boolean(detector.duringSpeech);
             const clip = detectorPush(detector, frame, mic.frameMs);
             if (clip) {
-              sendClip(clip, { duringSpeech });
+              const endOfSpeechMs = clip.endedOnSilence ? SILENCE_MS : null;
+              sendClip(clip, { duringSpeech, endOfSpeechMs });
             } else if (detector.speaking && !wasSpeaking) {
               if (phase === "speaking") {
                 // Headphones mode: a voice while he speaks cuts him off. The
@@ -902,7 +904,7 @@
           holdBtn.classList.remove("pressed");
           const clip = recording;
           recording = null;
-          if (clip && micIsOpen()) sendClip(clip.frames);
+          if (clip && micIsOpen()) sendClip(clip.frames, { endOfSpeechMs: 0 }); // release ends it
           else if (phase === "idle") showIdle();
         }
 
@@ -983,7 +985,8 @@
         }
 
         // Says the text with a local voice; resolves when it has ended.
-        function speak(text) {
+        // `onStart` runs when the voice actually starts.
+        function speak(text, { onStart } = {}) {
           const voice = localVoice();
           if (!voice) {
             if (!noVoiceNoted) {
@@ -995,6 +998,7 @@
           const utterance = new SpeechSynthesisUtterance(text);
           utterance.voice = voice;
           utterance.lang = voice.lang;
+          if (onStart) utterance.onstart = onStart;
           const done = new Promise((resolve) => {
             let check = null;
             let emptyChecks = 0;
@@ -1178,13 +1182,13 @@
         // the result(s) and returns {said, row}. The mic stays closed until
         // the speech ends, unless it is interrupted (then this turn no longer
         // owns `currentTurn` and leaves the state alone).
-        async function speakTurn(prepare) {
+        async function speakTurn(prepare, { onStart } = {}) {
           const turn = { jarvisRow: null };
           currentTurn = turn;
           try {
             const { said, row } = prepare();
             turn.jarvisRow = row;
-            if (said) speak(said);
+            if (said) speak(said, { onStart });
             if (speeches.size) {
               setPhase("speaking");
               showStatus("speaking... (Space to interrupt)");
@@ -1212,6 +1216,21 @@
           }
         }
 
+        // One dim line per live turn: how long each stage took, in ms.
+        function formatTimings({ endOfSpeechMs, roundTripMs, timings, speechStartMs }) {
+          if (!timings) return null;
+          const parts = [];
+          const add = (label, ms) => {
+            if (ms !== null && ms !== undefined) parts.push(label + Math.round(ms));
+          };
+          add("end-of-speech ", endOfSpeechMs);
+          if (timings.server_ms !== null) add("upload ", Math.max(0, roundTripMs - timings.server_ms));
+          add("whisper ", timings.whisper_ms);
+          add("model+tools (incl. y/N wait) ", timings.model_ms);
+          add("speech starts ", speechStartMs);
+          return parts.length ? "timing: " + parts.join(" · ") + " ms" : null;
+        }
+
         async function runTurn(body, contentType, options = {}) {
           if (phase !== "idle" || disabled) return;
           setPhase("out");
@@ -1219,15 +1238,33 @@
           const turn = { polling: true, askedForOk: false };
           pollTurnStatus(turn);
           let result;
+          const sent = performance.now();
           try {
             result = await postTurn(body, contentType, options);
           } finally {
             turn.polling = false;
             awaitingOk = false;
           }
+          const answered = performance.now();
           showQuestion(null);
           onEchoCheck(result);
-          await speakTurn(() => ({ said: spokenFor(result), row: logResult(result) }));
+          // Logged when the voice starts, or once the turn ends if it never does.
+          let timingLogged = false;
+          const logTiming = (speechStartMs) => {
+            if (timingLogged) return;
+            timingLogged = true;
+            const line = formatTimings({
+              endOfSpeechMs: options.endOfSpeechMs,
+              roundTripMs: answered - sent,
+              timings: result.timings,
+              speechStartMs,
+            });
+            if (line) logLine(line, "voice-dimmed");
+          };
+          await speakTurn(() => ({ said: spokenFor(result), row: logResult(result) }), {
+            onStart: () => logTiming(performance.now() - answered),
+          });
+          logTiming(null);
         }
 
         form.addEventListener("submit", (event) => {

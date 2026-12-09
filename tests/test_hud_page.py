@@ -3,8 +3,6 @@
 import re
 from pathlib import Path
 
-import pytest
-
 from voice.turns import ECHO, FIXED_PHRASES
 
 PAGE = Path(__file__).resolve().parent.parent / "hud" / "index.html"
@@ -71,7 +69,7 @@ def test_page_knows_echo_reason():
 def function_body(script: str, name: str) -> str:
     """The text of `function name(...)` up to the next top-level function."""
     match = re.search(
-        rf"\n        (?:async )?function {name}\(.*?(?=\n        (?:async )?function |\n        // ---)",
+        rf"\n        (?:async )?function {name}\(.*?(?=\n        (?:async )?function |\n        // ---|\Z)",
         script,
         re.DOTALL,
     )
@@ -147,3 +145,27 @@ def test_echo_drop_is_shown_with_a_tone_not_spoken():
     assert "speak(ECHO_NOTE" not in script
     # Shorter than the onset the detector needs, so the tone can't start a clip.
     assert const_number(script, "TONE_MS") < const_number(script, "MIN_SPEECH_MS")
+
+
+# --- Part 5: the timing line -------------------------------------------------
+
+
+def test_timing_line_labels():
+    body = function_body(voice_panel_script(page_html()), "formatTimings")
+    for label in (
+        '"timing: "',
+        '"end-of-speech "',
+        '"upload "',
+        '"whisper "',
+        '"model+tools (incl. y/N wait) "',
+        '"speech starts "',
+        '" ms"',
+    ):
+        assert label in body, label
+
+
+def test_timing_line_only_for_live_turns():
+    script = voice_panel_script(page_html())
+    assert "formatTimings(" in function_body(script, "runTurn")
+    assert "formatTimings(" not in function_body(script, "initVoicePanel")
+    assert "formatTimings(" not in function_body(script, "resumeRunningTurn")
