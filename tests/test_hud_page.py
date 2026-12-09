@@ -64,3 +64,46 @@ def test_page_phrases_match_server():
 @pytest.mark.xfail(strict=True, reason="the page learns ECHO in Task 5")
 def test_page_knows_echo_reason():
     assert ECHO in voice_panel_script(page_html())
+
+
+# --- Part 5: interrupting --------------------------------------------------
+
+
+def function_body(script: str, name: str) -> str:
+    """The text of `function name(...)` up to the next top-level function."""
+    match = re.search(
+        rf"\n        (?:async )?function {name}\(.*?(?=\n        (?:async )?function |\n        // ---)",
+        script,
+        re.DOTALL,
+    )
+    assert match, f"no function {name}"
+    return match.group(0)
+
+
+def test_interrupt_is_guarded():
+    body = function_body(voice_panel_script(page_html()), "interruptSpeech")
+    assert 'phase !== "speaking"' in body
+    assert "awaitingOk" in body
+
+
+def test_interrupt_marks_log_and_cancels_speech():
+    body = function_body(voice_panel_script(page_html()), "interruptSpeech")
+    assert "(interrupted)" in body
+    assert "speechSynthesis.cancel()" in body
+
+
+def test_key_repeat_ignored_before_interrupt():
+    script = voice_panel_script(page_html())
+    handler = script[script.index('addEventListener("keydown"') :]
+    assert handler.index("event.repeat") < handler.index("interruptSpeech")
+
+
+def test_new_conversation_stops_speech_first():
+    """A reset while he speaks would clear what the echo filter compares with."""
+    script = voice_panel_script(page_html())
+    handler = script[script.index('resetBtn.addEventListener("click"') :]
+    assert handler.index("interruptSpeech") < handler.index("/api/voice/reset")
+
+
+def test_no_turnout_left():
+    assert "turnOut" not in voice_panel_script(page_html())
