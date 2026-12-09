@@ -72,3 +72,31 @@ def test_quoted_title_echo_is_dropped():
 )
 def test_whisper_spelling_differences_still_match(clip, spoken):
     assert is_echo(clip, [spoken])
+
+
+# --- the user's table (2026-12-10): the spec for the long-clip rule ----------
+
+DENTIST_REPLY = "You have the dentist tomorrow at 10, and nothing on Friday morning."
+
+
+@pytest.mark.parametrize(
+    ("clip", "spoken", "dropped"),
+    [
+        # reuses single words of his, so it's a real correction
+        ("move the dentist to Friday", DENTIST_REPLY, False),
+        # repeats his phrase "dentist tomorrow": a known miss, say it twice
+        ("cancel the dentist tomorrow", DENTIST_REPLY, True),
+        # one-word clips that are his words are dropped: an echoed "okay" must
+        # never answer his own question
+        ("Friday", "Thursday or Friday?", True),
+        ("stop", "I can stop the timer.", True),
+        ("okay", "Okay, want me to add it?", True),
+    ],
+)
+def test_users_table(clip, spoken, dropped):
+    assert is_echo(clip, [spoken]) is dropped
+
+
+def test_long_clip_with_one_content_word_needs_a_run():
+    assert is_echo("at the dentist and the", ["You're at the dentist and the gym."])
+    assert not is_echo("and the dentist at the", [DENTIST_REPLY])

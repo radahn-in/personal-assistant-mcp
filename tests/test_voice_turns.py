@@ -599,3 +599,43 @@ async def test_echo_of_error_followed_by_reset_phrase():
         echo = await session.submit_audio(tone_wav(), during_speech=True)
     assert lost.conversation_reset
     assert (echo.outcome, echo.reason) == ("dropped", "sounded like Jarvis")
+
+
+# --- the echo streak behind headphones auto-off (Part 5) ---------------------
+
+
+async def test_repeat_between_echo_drops_resets_streak():
+    """Dropped, repeated (while he's silent, so unchecked) and passed, dropped
+    again: the streak never reaches 2, so headphones mode stays on."""
+    transcriber = FakeTranscriber()
+    open_fake = FakeOpener(FakeAssistant(reply=DENTIST))
+    session = VoiceSession(transcriber)
+    async with running(session, open_fake):
+        await session.submit_text("what's tomorrow")
+        hears(transcriber, "the dentist tomorrow at 10")
+        first = await session.submit_audio(tone_wav(), during_speech=True)
+        repeat = await session.submit_audio(tone_wav())
+        again = await session.submit_audio(tone_wav(), during_speech=True)
+    assert (first.reason, first.echo_streak) == ("sounded like Jarvis", 1)
+    assert (repeat.outcome, repeat.echo_streak) == ("reply", 0)
+    assert (again.reason, again.echo_streak) == ("sounded like Jarvis", 1)
+
+
+async def test_two_echo_drops_in_a_row_make_a_streak_of_two():
+    transcriber = FakeTranscriber("I need your OK in the terminal")
+    session = VoiceSession(transcriber)
+    async with running(session, FakeOpener()):
+        first = await session.submit_audio(tone_wav(), during_speech=True)
+        second = await session.submit_audio(tone_wav(), during_speech=True)
+    assert (first.echo_streak, second.echo_streak) == (1, 2)
+
+
+async def test_other_drop_resets_streak():
+    transcriber = FakeTranscriber("I need your OK in the terminal")
+    session = VoiceSession(transcriber)
+    async with running(session, FakeOpener()):
+        await session.submit_audio(tone_wav(), during_speech=True)
+        quiet = await session.submit_audio(wav(numpy.zeros(16_000, numpy.int16)))
+        after = await session.submit_audio(tone_wav(), during_speech=True)
+    assert quiet.echo_streak == 0
+    assert after.echo_streak == 1

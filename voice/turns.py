@@ -82,6 +82,10 @@ class TurnResult:
     # model_ms (includes tools and any y/N wait), server_ms (submit to done).
     # None for a stage that didn't run; the whole dict is None if refused.
     timings: dict[str, int | None] | None = None
+    # Turns in a row the worker dropped as Jarvis's own echo, this one
+    # included; any other served result resets it. The page turns headphones
+    # mode off at 2.
+    echo_streak: int = 0
     at: str = field(default_factory=_now)
 
     def to_json(self) -> dict:
@@ -239,6 +243,7 @@ class VoiceSession:
         self._state = "idle"
         self._question: str | None = None
         self._last_spoken: str | None = None  # what the page last read aloud
+        self._echo_streak = 0
 
     # --- the worker ---------------------------------------------------------
 
@@ -254,6 +259,7 @@ class VoiceSession:
                             job.result = await self._serve(job, conversation)
                             if isinstance(job.result, TurnResult):
                                 job.result.timings = job.timings
+                                self._count_echo(job.result)
                         finally:
                             if job.result is not None:
                                 self._finish(job)
@@ -337,6 +343,11 @@ class VoiceSession:
         if problem:
             return TurnResult("dropped", heard=heard, reason=problem)
         return heard
+
+    def _count_echo(self, result: TurnResult) -> None:
+        echo = result.outcome == "dropped" and result.reason == ECHO
+        self._echo_streak = self._echo_streak + 1 if echo else 0
+        result.echo_streak = self._echo_streak
 
     def _spoken_texts(self) -> list[str]:
         """What the page may have been saying: the last thing it read aloud

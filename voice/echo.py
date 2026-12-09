@@ -14,7 +14,15 @@ page's fixed lines), never from the page.
   appear next to each other in his speech. Real interruptions are often short
   and reuse his words ("and tomorrow?"), but rarely as an exact run.
 - Longer clips: an echo if at least `LONG_CLIP_SHARE` of the clip's content
-  words (not `STOP_WORDS`) line up with his.
+  words (not `STOP_WORDS`) are covered by runs of at least `MIN_RUN` of his
+  content words in a row. Echoes come as runs; corrections reuse single words
+  ("move the dentist to Friday"). A correction that repeats his phrase
+  ("cancel the dentist tomorrow") is a known miss: it's said twice.
+  With fewer than `MIN_RUN` content words, the short-clip rule applies.
+
+When unsure, dropping is the safer mistake: a wrong drop costs the user one
+repeat (said while he's silent, so it isn't checked), while a wrong pass can
+turn his own question ("Okay, want me to add it?") into their answer.
 """
 
 import re
@@ -23,6 +31,7 @@ from difflib import SequenceMatcher
 
 SHORT_CLIP_WORDS = 3
 LONG_CLIP_SHARE = 0.6
+MIN_RUN = 2  # long clips: only runs of this many of his words in a row count
 
 STOP_WORDS = frozenset(
     [
@@ -73,7 +82,29 @@ STOP_WORDS = frozenset(
 NUMBER_WORDS = {
     w: str(n)
     for n, w in enumerate(
-        ["zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen", "seventeen", "eighteen", "nineteen", "twenty"]
+        [
+            "zero",
+            "one",
+            "two",
+            "three",
+            "four",
+            "five",
+            "six",
+            "seven",
+            "eight",
+            "nine",
+            "ten",
+            "eleven",
+            "twelve",
+            "thirteen",
+            "fourteen",
+            "fifteen",
+            "sixteen",
+            "seventeen",
+            "eighteen",
+            "nineteen",
+            "twenty",
+        ]
     )
 } | {"thirty": "30", "forty": "40", "fifty": "50"}
 SPELLINGS = {"ok": "okay", "can't": "can not", "won't": "will not"}
@@ -129,13 +160,14 @@ def _matches(clip: list[str], spoken: list[str]) -> bool:
     if len(clip) <= SHORT_CLIP_WORDS:
         return _contiguous(clip, spoken)
     content = [w for w in clip if w not in STOP_WORDS]
-    if not content:
+    if len(content) < MIN_RUN:
         return _contiguous(clip, spoken)
     theirs = [w for w in spoken if w not in STOP_WORDS]
     blocks = SequenceMatcher(
         None, content, theirs, autojunk=False
     ).get_matching_blocks()
-    return sum(b.size for b in blocks) / len(content) >= LONG_CLIP_SHARE
+    covered = sum(b.size for b in blocks if b.size >= MIN_RUN)
+    return covered / len(content) >= LONG_CLIP_SHARE
 
 
 def is_echo(transcript: str, spoken: Iterable[str]) -> bool:
