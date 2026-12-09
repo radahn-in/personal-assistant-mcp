@@ -584,6 +584,7 @@
         const SILENCE_MS = 750; // continuous: silence this long ends it
         const PREROLL_MS = 300; // continuous: audio kept from before the start
         const MAX_CLIP_MS = 30000; // a clip is sent once it gets this long
+        const MIN_HOLD_MS = 400; // hold-to-talk: shorter presses send nothing (the server's MIN_CLIP_S)
         const STATUS_POLL_MS = 500; // status poll while a turn is out
         const RESUME_MAX_FAILED_POLLS = 20; // ~10 s of failed polls after a reload: give up and unlock
         const SPEECH_CHECK_MS = 250; // backstop for a missing utterance onend
@@ -904,8 +905,12 @@
           holdBtn.classList.remove("pressed");
           const clip = recording;
           recording = null;
-          if (clip && micIsOpen()) sendClip(clip.frames, { endOfSpeechMs: 0 }); // release ends it
-          else if (phase === "idle") showIdle();
+          // A tap that only cut him off sends nothing.
+          if (clip && micIsOpen() && clip.ms >= MIN_HOLD_MS) {
+            sendClip(clip.frames, { endOfSpeechMs: 0 }); // release ends it
+          } else if (phase === "idle") {
+            showIdle();
+          }
         }
 
         holdBtn.addEventListener("pointerdown", (event) => {

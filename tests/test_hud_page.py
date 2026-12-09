@@ -169,3 +169,11 @@ def test_timing_line_only_for_live_turns():
     assert "formatTimings(" in function_body(script, "runTurn")
     assert "formatTimings(" not in function_body(script, "initVoicePanel")
     assert "formatTimings(" not in function_body(script, "resumeRunningTurn")
+
+
+def test_tap_to_interrupt_sends_no_clip():
+    """A quick press that only cuts him off mustn't post a too-short clip
+    (the server would drop anything under 0.4 s)."""
+    script = voice_panel_script(page_html())
+    assert const_number(script, "MIN_HOLD_MS") == 400
+    assert "MIN_HOLD_MS" in function_body(script, "finishHold")
