@@ -310,6 +310,12 @@
           <label class="voice-hint">
             Continuous: <input type="checkbox" id="voice-continuous" />
           </label>
+          <label
+            class="voice-hint"
+            title="Continuous mode keeps listening while Jarvis speaks, so your voice cuts him off. Only with headphones."
+          >
+            Headphones: <input type="checkbox" id="voice-headphones" autocomplete="off" />
+          </label>
         </div>
         <div class="voice-row">
           <span id="voice-status">status: connecting...</span>
@@ -578,16 +584,24 @@
         const SILENCE_MS = 750; // continuous: silence this long ends it
         const PREROLL_MS = 300; // continuous: audio kept from before the start
         const MAX_CLIP_MS = 30000; // a clip is sent once it gets this long
+        const MIN_HOLD_MS = 400; // hold-to-talk: shorter presses send nothing (the server's MIN_CLIP_S)
         const STATUS_POLL_MS = 500; // status poll while a turn is out
         const RESUME_MAX_FAILED_POLLS = 20; // ~10 s of failed polls after a reload: give up and unlock
         const SPEECH_CHECK_MS = 250; // backstop for a missing utterance onend
         const SPEECH_EMPTY_CHECKS = 3; // consecutive empty-queue checks before it counts
+        const TONE_MS = 150; // the echo-drop beep: shorter than MIN_SPEECH_MS, so it can't start a clip
+        const EARLY_CUT_MS = 1000; // a cut-in this soon after he starts is "early" (on speakers, his own voice)
+        const ECHO_LIMIT = 2; // echo drops in a row (counted by the server) before headphones mode goes off
 
         const CONFIRM_PHRASE = "I need your OK in the terminal";
         const RESET_PHRASE = "I lost the thread and started a new conversation";
         const NO_VOICE_NOTE = "No local voice found; replies are shown, not spoken";
         const NOT_RUNNING = "Voice service not running (python -m voice.service)";
         const FINISH_FIRST = "finish this turn first";
+        const ECHO_REASON = "sounded like Jarvis"; // voice/turns.py ECHO
+        // Shown, never spoken: speaking it would be one more thing to echo.
+        const ECHO_NOTE = "didn't catch that, it sounded like me; say it again";
+        const SPEAKERS_NOTE = "sounds like speakers; headphones mode off";
         // Reasons from voice/turns.py and the phrase spoken for each.
         const ERROR_PHRASES = {
           "usage limit reached": "I couldn't reach Claude: usage limit reached",
@@ -602,6 +616,7 @@
 
         const holdBtn = document.getElementById("voice-hold");
         const continuousBox = document.getElementById("voice-continuous");
+        const headphonesBox = document.getElementById("voice-headphones");
         const statusEl = document.getElementById("voice-status");
         const questionEl = document.getElementById("voice-question");
         const form = document.getElementById("voice-form");
@@ -708,6 +723,7 @@
           d.silentMs = loud ? 0 : d.silentMs + frameMs;
           if (d.silentMs >= SILENCE_MS || d.clipMs >= MAX_CLIP_MS) {
             const clip = d.clip;
+            clip.endedOnSilence = d.silentMs >= SILENCE_MS; // for the timing line
             Object.assign(d, newDetector());
             return clip;
           }
@@ -717,7 +733,13 @@
         // --- state ------------------------------------------------------------
 
         let disabled = false; // read-only HUD: no voice service behind it
-        let turnOut = false; // from send until the response is in and speech ended
+        // "out": a turn is on the server (mic closed, controls locked, Space
+        // ignored). "speaking": its reply is being read; Space or the hold
+        // button cuts him off. The y/N wait is always in "out": the server
+        // answers only once the turn has ended.
+        let phase = "idle"; // "idle" | "out" | "speaking"
+        let awaitingOk = false; // a delete waits for y/N in the terminal
+        let currentTurn = null; // {jarvisRow} of the reply being spoken
         let mic = null; // {ctx, track, frameMs} once the mic is open
         let micStarting = null; // the promise of opening it, made once
         let holding = false; // hold-to-talk pressed (pointer or Space)
@@ -795,9 +817,15 @@
           return mic;
         }
 
-        // The mic only hears while no turn is out.
+        function headphonesOn() {
+          return continuousBox.checked && headphonesBox.checked;
+        }
+
+        // The mic hears while no turn is out; while he speaks only in
+        // headphones mode (on speakers it would hear him).
         function micIsOpen() {
-          return mic !== null && !turnOut && !disabled;
+          if (mic === null || disabled) return false;
+          return phase === "idle" || (phase === "speaking" && headphonesOn());
         }
 
         function applyMicGate() {
@@ -816,23 +844,50 @@
             if (recording.ms >= MAX_CLIP_MS) finishHold();
           } else if (continuousBox.checked) {
             const wasSpeaking = detector.speaking;
+            // Read before the push: a finished clip resets the detector.
+            const duringSpeech = Boolean(detector.duringSpeech);
+            const earlyCut = Boolean(detector.earlyCut);
             const clip = detectorPush(detector, frame, mic.frameMs);
-            if (clip) sendClip(clip);
-            else if (detector.speaking && !wasSpeaking) showStatus("listening... (hearing you)");
+            if (clip) {
+              const endOfSpeechMs = clip.endedOnSilence ? SILENCE_MS : null;
+              sendClip(clip, { duringSpeech, earlyCut, endOfSpeechMs });
+            } else if (detector.speaking && !wasSpeaking) {
+              if (phase === "speaking") {
+                // Headphones mode: a voice while he speaks cuts him off. The
+                // server checks the clip isn't just him, heard on speakers.
+                detector.duringSpeech = true;
+                const started = currentTurn && currentTurn.startedAt;
+                detector.earlyCut = !started || performance.now() - started <= EARLY_CUT_MS;
+                interruptSpeech();
+              }
+              showStatus("listening... (hearing you)");
+            }
           }
         }
 
-        function sendClip(frames) {
+        function sendClip(frames, options = {}) {
           if (!frames.length || !mic) return;
           const samples = resample(concatFrames(frames), mic.ctx.sampleRate, TARGET_RATE);
           const wav = encodeWav(samples, TARGET_RATE);
-          runTurn(new Blob([wav], { type: "audio/wav" }), "audio/wav");
+          runTurn(new Blob([wav], { type: "audio/wav" }), "audio/wav", options);
+        }
+
+        // A short beep through the mic's audio context: a clip was dropped.
+        function playTone() {
+          if (!mic) return;
+          const osc = mic.ctx.createOscillator();
+          const gain = mic.ctx.createGain();
+          osc.frequency.value = 660;
+          gain.gain.value = 0.1;
+          osc.connect(gain).connect(mic.ctx.destination);
+          osc.start();
+          osc.stop(mic.ctx.currentTime + TONE_MS / 1000);
         }
 
         // --- hold to talk -----------------------------------------------------
 
         async function startHold() {
-          if (holding || disabled || turnOut || continuousBox.checked) return;
+          if (holding || disabled || phase !== "idle" || continuousBox.checked) return;
           holding = true;
           holdBtn.classList.add("pressed");
           try {
@@ -854,12 +909,17 @@
           holdBtn.classList.remove("pressed");
           const clip = recording;
           recording = null;
-          if (clip && micIsOpen()) sendClip(clip.frames);
-          else if (!turnOut) showIdle();
+          // A tap that only cut him off sends nothing.
+          if (clip && micIsOpen() && clip.ms >= MIN_HOLD_MS) {
+            sendClip(clip.frames, { endOfSpeechMs: 0 }); // release ends it
+          } else if (phase === "idle") {
+            showIdle();
+          }
         }
 
         holdBtn.addEventListener("pointerdown", (event) => {
           if (event.button !== 0) return;
+          if (phase === "speaking" && !interruptSpeech()) return;
           holdBtn.setPointerCapture(event.pointerId);
           startHold();
         });
@@ -882,7 +942,8 @@
           if (event.code !== "Space" || isTyping()) return;
           event.preventDefault();
           if (event.repeat) return;
-          startHold();
+          if (phase === "speaking" && !interruptSpeech()) return;
+          startHold(); // hold-to-talk: the same press records the next turn
         });
         document.addEventListener("keyup", (event) => {
           if (event.code !== "Space") return;
@@ -899,6 +960,8 @@
 
         continuousBox.addEventListener("change", async () => {
           detector = newDetector();
+          if (!continuousBox.checked) headphonesBox.checked = false;
+          applyMicGate();
           updateControls();
           if (continuousBox.checked) {
             try {
@@ -910,7 +973,12 @@
               return;
             }
           }
-          if (!turnOut) showIdle();
+          if (phase === "idle") showIdle();
+        });
+
+        headphonesBox.addEventListener("change", () => {
+          if (headphonesBox.checked && noteEl.textContent === SPEAKERS_NOTE) noteEl.textContent = "";
+          applyMicGate();
         });
 
         // --- speaking ---------------------------------------------------------
@@ -926,7 +994,8 @@
         }
 
         // Says the text with a local voice; resolves when it has ended.
-        function speak(text) {
+        // `onStart` runs when the voice actually starts.
+        function speak(text, { onStart } = {}) {
           const voice = localVoice();
           if (!voice) {
             if (!noVoiceNoted) {
@@ -938,6 +1007,7 @@
           const utterance = new SpeechSynthesisUtterance(text);
           utterance.voice = voice;
           utterance.lang = voice.lang;
+          if (onStart) utterance.onstart = onStart;
           const done = new Promise((resolve) => {
             let check = null;
             let emptyChecks = 0;
@@ -967,6 +1037,19 @@
           return entry;
         }
 
+        // Cuts off the reply being spoken. Never touches a turn still on the
+        // server, and never runs while a delete waits for y/N.
+        function interruptSpeech() {
+          if (phase !== "speaking" || awaitingOk || !currentTurn) return false;
+          const row = currentTurn.jarvisRow;
+          if (row) row.textContent += " (interrupted)";
+          currentTurn = null;
+          speechSynthesis.cancel(); // ends every queued utterance
+          setPhase("idle");
+          showIdle();
+          return true;
+        }
+
         async function speechEnded() {
           while (speeches.size) await Promise.all([...speeches]);
         }
@@ -989,6 +1072,7 @@
           row.textContent = text;
           logEl.appendChild(row);
           logEl.scrollTop = logEl.scrollHeight;
+          return row;
         }
 
         function logDivider(text) {
@@ -999,10 +1083,16 @@
           logEl.scrollTop = logEl.scrollHeight;
         }
 
+        // Returns the `jarvis:` row, if any, so an interruption can mark it.
         function logResult(result) {
+          let jarvisRow = null;
           if (result.outcome === "reply") {
             logLine("you (heard): " + (result.heard || ""), "voice-you");
-            logLine("jarvis: " + (result.reply || ""), "voice-jarvis");
+            jarvisRow = logLine("jarvis: " + (result.reply || ""), "voice-jarvis");
+          } else if (result.reason === ECHO_REASON) {
+            let text = ECHO_NOTE;
+            if (result.heard) text += ' (heard: "' + result.heard + '")';
+            logLine(text, "voice-dimmed");
           } else if (result.outcome === "dropped" || result.outcome === "busy") {
             let text = "dropped: " + (result.reason || "");
             if (result.heard) text += ' (heard: "' + result.heard + '")';
@@ -1012,6 +1102,7 @@
             logLine("error: " + (result.reason || "unknown"), "voice-error");
           }
           if (result.conversation_reset) logDivider("new conversation");
+          return jarvisRow;
         }
 
         // --- status -----------------------------------------------------------
@@ -1047,6 +1138,7 @@
 
         function onTurnStatus(turn, status) {
           showStatus(STATE_LABELS[status.state] || "working...");
+          awaitingOk = status.state === "awaiting_confirmation";
           if (status.state === "awaiting_confirmation") {
             showQuestion(status.question);
             if (!turn.askedForOk) {
@@ -1064,13 +1156,14 @@
           return { outcome: "error", heard: null, reply: null, reason, conversation_reset: false };
         }
 
-        async function postTurn(body, contentType) {
+        // `duringSpeech`: the clip began while he spoke; `earlyCut`: within
+        // EARLY_CUT_MS of his voice starting. Only this token is sent, never
+        // his words; the server compares with its own copy.
+        async function postTurn(body, contentType, { duringSpeech = false, earlyCut = false } = {}) {
+          const flag = duringSpeech ? { "X-During-Speech": earlyCut ? "early" : "1" } : {};
+          const headers = { "Content-Type": contentType, ...flag };
           try {
-            const res = await fetch("/api/voice/turn", {
-              method: "POST",
-              headers: { "Content-Type": contentType },
-              body,
-            });
+            const res = await fetch("/api/voice/turn", { method: "POST", headers, body });
             if (res.status === 200 || res.status === 409) return await res.json();
             return localError("request refused (HTTP " + res.status + ")");
           } catch {
@@ -1078,57 +1171,132 @@
           }
         }
 
-        function setTurnOut(out) {
-          turnOut = out;
+        function setPhase(next) {
+          phase = next;
           applyMicGate();
           updateControls();
         }
 
         function updateControls() {
-          holdBtn.disabled = disabled || turnOut || continuousBox.checked;
-          textBox.disabled = disabled || turnOut;
-          sendBtn.disabled = disabled || turnOut;
+          // Enabled while he speaks, in either mode: a press cuts him off.
+          holdBtn.disabled =
+            disabled || phase === "out" || (phase === "idle" && continuousBox.checked);
+          headphonesBox.disabled = disabled || !continuousBox.checked;
+          textBox.disabled = disabled || phase !== "idle";
+          sendBtn.disabled = disabled || phase !== "idle";
           continuousBox.disabled = disabled;
           resetBtn.disabled = disabled;
         }
 
+        // The speaking phase of a turn whose response is in. `prepare` logs
+        // the result(s) and returns {said, row}. The mic stays closed until
+        // the speech ends, unless it is interrupted (then this turn no longer
+        // owns `currentTurn` and leaves the state alone).
+        async function speakTurn(prepare, { onStart } = {}) {
+          const turn = { jarvisRow: null, startedAt: null };
+          currentTurn = turn;
+          try {
+            const { said, row } = prepare();
+            turn.jarvisRow = row;
+            const started = () => {
+              turn.startedAt = turn.startedAt || performance.now(); // for early cuts
+              if (onStart) onStart();
+            };
+            if (said) speak(said, { onStart: started });
+            if (speeches.size) {
+              setPhase("speaking");
+              showStatus("speaking... (Space to interrupt)");
+            }
+            await speechEnded();
+          } finally {
+            if (currentTurn === turn) {
+              currentTurn = null;
+              setPhase("idle");
+              showIdle();
+            }
+          }
+        }
+
         // One turn: the mic stays closed from here until the response is in
-        // and anything said about it has finished, whatever the status says.
-        async function runTurn(body, contentType) {
-          if (turnOut || disabled) return;
-          setTurnOut(true);
+        // and anything said about it has finished or been cut off.
+        // Echo drops get a beep (the note is in the log). Two in a row means
+        // he's coming out of speakers: headphones mode goes off.
+        function onEchoCheck(result) {
+          if (result.reason === ECHO_REASON) playTone();
+          if (result.echo_streak >= ECHO_LIMIT && headphonesBox.checked) {
+            headphonesBox.checked = false;
+            noteEl.textContent = SPEAKERS_NOTE;
+            applyMicGate();
+          }
+        }
+
+        // One dim line per live turn: how long each stage took, in ms.
+        function formatTimings({ endOfSpeechMs, roundTripMs, timings, speechStartMs }) {
+          if (!timings) return null;
+          const parts = [];
+          // null: the stage didn't run, so it's left out. Anything else that
+          // isn't a number (a missing value) shows as a dash.
+          const add = (label, ms) => {
+            if (ms === null) return;
+            parts.push(label + (Number.isFinite(ms) ? Math.round(ms) : "—"));
+          };
+          add("end-of-speech ", endOfSpeechMs ?? null);
+          add("upload ", Math.max(0, roundTripMs - timings.server_ms));
+          add("whisper ", timings.whisper_ms);
+          add("model+tools (incl. y/N wait) ", timings.model_ms);
+          add("speech starts ", speechStartMs);
+          return parts.length ? "timing: " + parts.join(" · ") + " ms" : null;
+        }
+
+        async function runTurn(body, contentType, options = {}) {
+          if (phase !== "idle" || disabled) return;
+          setPhase("out");
           showStatus("sending...");
           const turn = { polling: true, askedForOk: false };
           pollTurnStatus(turn);
           let result;
+          const sent = performance.now();
           try {
-            result = await postTurn(body, contentType);
+            result = await postTurn(body, contentType, options);
           } finally {
             turn.polling = false;
+            awaitingOk = false;
           }
+          const answered = performance.now();
           showQuestion(null);
-          try {
-            logResult(result);
-            const said = spokenFor(result);
-            if (said) speak(said);
-            if (speeches.size) showStatus("speaking...");
-            await speechEnded();
-          } finally {
-            setTurnOut(false);
-            showIdle();
-          }
+          onEchoCheck(result);
+          // Logged when the voice starts, or once the turn ends if it never does.
+          let timingLogged = false;
+          const logTiming = (speechStartMs) => {
+            if (timingLogged) return;
+            timingLogged = true;
+            const line = formatTimings({
+              endOfSpeechMs: options.endOfSpeechMs,
+              roundTripMs: answered - sent,
+              timings: result.timings,
+              speechStartMs,
+            });
+            if (line) logLine(line, "voice-dimmed");
+          };
+          await speakTurn(() => ({ said: spokenFor(result), row: logResult(result) }), {
+            onStart: () => logTiming(performance.now() - answered),
+          });
+          logTiming(null);
         }
 
         form.addEventListener("submit", (event) => {
           event.preventDefault();
           const text = textBox.value.trim();
-          if (!text || turnOut || disabled) return;
+          if (!text || phase !== "idle" || disabled) return;
           textBox.value = "";
           runTurn(JSON.stringify({ text }), "application/json");
         });
 
         resetBtn.addEventListener("click", async () => {
           if (disabled) return;
+          // Stop him first: the server forgets what he was saying on a
+          // reset, so an echo of the rest would no longer be caught.
+          if (phase === "speaking") interruptSpeech();
           try {
             const res = await fetch("/api/voice/reset", { method: "POST" });
             if (res.status === 409) {
@@ -1148,12 +1316,15 @@
         function disablePanel(message) {
           disabled = true;
           continuousBox.checked = false;
+          headphonesBox.checked = false;
           applyMicGate();
           updateControls();
           showStatus(message);
         }
 
         async function initVoicePanel() {
+          // Never remembered: browsers restore checkboxes on reload.
+          headphonesBox.checked = false;
           updateControls();
           let res;
           try {
@@ -1195,10 +1366,11 @@
         }
 
         async function resumeRunningTurn(status, lastAt) {
-          setTurnOut(true);
+          setPhase("out");
           const turn = { polling: true, askedForOk: false };
           let failedPolls = 0;
           let lostContact = false;
+          let handedOver = false;
           try {
             onTurnStatus(turn, status);
             while (status.state && status.state !== "idle") {
@@ -1222,19 +1394,23 @@
               }
               onTurnStatus(turn, status);
             }
+            awaitingOk = false;
             showQuestion(null);
             const fresh = newerThan(status.history, lastAt);
-            for (const result of fresh) logResult(result);
-            if (fresh.length) {
-              const said = spokenFor(fresh[fresh.length - 1]);
-              if (said) speak(said);
-              if (speeches.size) showStatus("speaking...");
-            }
-            await speechEnded();
+            handedOver = true;
+            await speakTurn(() => {
+              let row = null;
+              for (const result of fresh) row = logResult(result);
+              const newest = fresh[fresh.length - 1];
+              return { said: newest ? spokenFor(newest) : "", row };
+            });
           } finally {
-            setTurnOut(false);
-            if (lostContact) showStatus("lost contact with the voice service; reload to retry");
-            else showIdle();
+            if (!handedOver) {
+              awaitingOk = false;
+              setPhase("idle");
+              if (lostContact) showStatus("lost contact with the voice service; reload to retry");
+              else showIdle();
+            }
           }
         }
 

@@ -11,6 +11,7 @@ and the result still lands in the history.
 """
 
 import logging
+import time
 from collections import deque
 from collections.abc import AsyncIterator, Callable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
@@ -29,6 +30,7 @@ from claude_agent_sdk import (
     TextBlock,
 )
 
+from voice.echo import is_echo, words
 from voice.stt import Transcriber, clip_problem, decode_wav, transcript_problem
 
 log = logging.getLogger(__name__)
@@ -42,12 +44,32 @@ TIMED_OUT = "timed out"
 USAGE_LIMIT = "usage limit reached"
 WENT_WRONG = "something went wrong; details in the terminal"
 STOPPED = "voice service stopped; restart it"
+ECHO = "sounded like Jarvis"
+
+# What the HUD page says aloud besides replies; it keeps identical copies
+# (tests/test_hud_page.py checks). The echo filter compares against these.
+CONFIRM_PHRASE = "I need your OK in the terminal"
+RESET_PHRASE = "I lost the thread and started a new conversation"
+ERROR_PHRASES = {
+    USAGE_LIMIT: "I couldn't reach Claude: usage limit reached",
+    WENT_WRONG: "I couldn't reach Claude: something went wrong; details in the terminal",
+}
+FIXED_PHRASES = (CONFIRM_PHRASE, RESET_PHRASE, *ERROR_PHRASES.values())
+
+EARLY_CUT_MAX_WORDS = 2
+"""An early cut this short is treated as Jarvis even if it doesn't match: on
+speakers Whisper can mishear his first word ("Okay" as "Yeah"), and that must
+never reach Claude as the user's answer to his question."""
 
 OPEN_TIMEOUT_S = 60.0
 """How long starting a conversation may take before the worker gives up."""
 
 CLOSE_TIMEOUT_S = 10.0
 """How long to wait for a stuck conversation to shut down before moving on."""
+
+
+def _ms_since(started: float) -> int:
+    return round((time.monotonic() - started) * 1000)
 
 
 def _now() -> str:
@@ -61,6 +83,15 @@ class TurnResult:
     reply: str | None = None
     reason: str | None = None
     conversation_reset: bool = False
+    # Whole milliseconds per stage, on turns the worker served: whisper_ms,
+    # model_ms (includes tools and any y/N wait), server_ms (submit to done).
+    # None for a stage that didn't run; the whole dict is None if refused.
+    timings: dict[str, int | None] | None = None
+    # Early cuts (a voice within 1 s of his starting) dropped as his own echo,
+    # since the last cut-in that went through to Claude. Other turns leave it
+    # alone. On speakers his voice cuts him that early on every reply, so the
+    # page turns headphones mode off at 2.
+    echo_streak: int = 0
     at: str = field(default_factory=_now)
 
     def to_json(self) -> dict:
@@ -140,10 +171,29 @@ async def open_sdk_assistant(
         yield SdkAssistant(client)
 
 
+def _spoken_for(result: TurnResult) -> str | None:
+    """What the page reads aloud for a result (as `spokenFor` in the page),
+    or None if it says nothing."""
+    parts = []
+    if result.outcome == "reply" and result.reply:
+        parts.append(result.reply)
+    if result.outcome == "error":
+        reason = result.reason or "unknown"
+        parts.append(ERROR_PHRASES.get(reason, "Voice error: " + reason))
+    if result.conversation_reset:
+        parts.append(RESET_PHRASE)
+    return ". ".join(parts) or None
+
+
 @dataclass
 class _Job:
     kind: Literal["audio", "text", "reset"]
     payload: bytes | str | None = None
+    during_speech: bool = False  # recorded while the page was speaking
+    early_cut: bool = False  # ...and it cut him off within 1 s of his starting
+    timings: dict[str, int | None] = field(
+        default_factory=lambda: dict.fromkeys(("whisper_ms", "model_ms", "server_ms"))
+    )
     done: anyio.Event = field(default_factory=anyio.Event)
     result: TurnResult | bool | None = None
 
@@ -199,6 +249,8 @@ class VoiceSession:
         self._job: _Job | None = None
         self._state = "idle"
         self._question: str | None = None
+        self._last_spoken: str | None = None  # what the page last read aloud
+        self._echo_streak = 0
 
     # --- the worker ---------------------------------------------------------
 
@@ -212,6 +264,9 @@ class VoiceSession:
                     async for job in self._receive:
                         try:
                             job.result = await self._serve(job, conversation)
+                            if isinstance(job.result, TurnResult):
+                                job.result.timings = job.timings
+                                self._count_echo(job, job.result)
                         finally:
                             if job.result is not None:
                                 self._finish(job)
@@ -227,12 +282,13 @@ class VoiceSession:
     async def _serve(self, job: _Job, conversation: _Conversation) -> TurnResult | bool:
         if job.kind == "reset":
             await conversation.rebuild()
+            self._last_spoken = None
             return True
         heard: str | TurnResult | None = None
         try:
             if job.kind == "audio":
                 assert isinstance(job.payload, bytes)
-                heard = await self._listen(job.payload)
+                heard = await self._listen(job.payload, job)
             else:
                 assert isinstance(job.payload, str)
                 heard = job.payload.strip() or TurnResult(
@@ -240,11 +296,17 @@ class VoiceSession:
                 )
             if isinstance(heard, TurnResult):
                 return heard
+            if job.during_speech and self._sounds_like_jarvis(heard, job.early_cut):
+                return TurnResult("dropped", heard=heard, reason=ECHO)
             assert conversation.assistant is not None
             self._state = "thinking"
             try:
-                with anyio.fail_after(self._turn_timeout):
-                    reply = await conversation.assistant.ask(heard)
+                started = time.monotonic()
+                try:
+                    with anyio.fail_after(self._turn_timeout):
+                        reply = await conversation.assistant.ask(heard)
+                finally:
+                    job.timings["model_ms"] = _ms_since(started)
                 return TurnResult("reply", heard=heard, reply=reply)
             except TimeoutError:
                 log.exception("voice turn timed out; starting a new conversation")
@@ -268,7 +330,7 @@ class VoiceSession:
         lost.conversation_reset = True
         return lost
 
-    async def _listen(self, wav: bytes) -> str | TurnResult:
+    async def _listen(self, wav: bytes, job: _Job) -> str | TurnResult:
         """The transcript to send, or why the clip was dropped."""
         try:
             samples = decode_wav(wav)
@@ -278,19 +340,44 @@ class VoiceSession:
         if problem:
             return TurnResult("dropped", reason=problem)
         self._state = "transcribing"
+        started = time.monotonic()
         transcript = await anyio.to_thread.run_sync(
             self._transcriber.transcribe, samples
         )
+        job.timings["whisper_ms"] = _ms_since(started)
         heard = transcript.text.strip()
         problem = transcript_problem(transcript)
         if problem:
             return TurnResult("dropped", heard=heard, reason=problem)
         return heard
 
+    def _sounds_like_jarvis(self, heard: str, early_cut: bool) -> bool:
+        if early_cut and len(words(heard)) <= EARLY_CUT_MAX_WORDS:
+            return True
+        return is_echo(heard, self._spoken_texts())
+
+    def _count_echo(self, job: _Job, result: TurnResult) -> None:
+        if job.early_cut and result.reason == ECHO:
+            self._echo_streak += 1
+        elif job.during_speech and result.outcome in ("reply", "error"):
+            self._echo_streak = 0  # a cut-in went through: not speakers
+        result.echo_streak = self._echo_streak
+
+    def _spoken_texts(self) -> list[str]:
+        """What the page may have been saying: the last thing it read aloud
+        (none on the first turn or after a reset), plus its fixed lines."""
+        texts = list(FIXED_PHRASES)
+        if self._last_spoken:
+            texts.insert(0, self._last_spoken)
+        return texts
+
     def _finish(self, job: _Job) -> None:
         """End a job: record it, free the session, wake the caller."""
         if isinstance(job.result, TurnResult):
             self._history.append(job.result)
+            spoken = _spoken_for(job.result)
+            if spoken is not None:
+                self._last_spoken = spoken
         self._busy = False
         self._state = "idle"
         self._question = None
@@ -308,6 +395,7 @@ class VoiceSession:
                 return False
             self._history.append(refused)
             return refused
+        started = time.monotonic()
         self._busy = True
         self._job = job
         try:
@@ -318,6 +406,8 @@ class VoiceSession:
         # Waiting is all a caller does: if it's cancelled, the turn goes on.
         await job.done.wait()
         assert job.result is not None
+        if isinstance(job.result, TurnResult) and job.result.timings is not None:
+            job.result.timings["server_ms"] = _ms_since(started)
         return job.result
 
     def _refusal(self) -> TurnResult | None:
@@ -328,8 +418,14 @@ class VoiceSession:
             return TurnResult("busy", reason=BUSY)
         return None
 
-    async def submit_audio(self, wav: bytes) -> TurnResult:
-        result = await self._submit(_Job("audio", wav))
+    async def submit_audio(
+        self, wav: bytes, *, during_speech: bool = False, early_cut: bool = False
+    ) -> TurnResult:
+        """`during_speech`: the clip began while the page was speaking, so it
+        is dropped if it sounds like Jarvis himself (see `voice.echo`).
+        `early_cut`: it cut him off within 1 s of his starting."""
+        job = _Job("audio", wav, during_speech=during_speech, early_cut=early_cut)
+        result = await self._submit(job)
         assert isinstance(result, TurnResult)
         return result
 

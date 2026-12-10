@@ -3,6 +3,8 @@
 import re
 from pathlib import Path
 
+from voice.turns import ECHO, FIXED_PHRASES
+
 PAGE = Path(__file__).resolve().parent.parent / "hud" / "index.html"
 
 
@@ -13,7 +15,7 @@ def page_html() -> str:
 def voice_panel_script(html: str) -> str:
     """The body of the page's `<script id="voice-panel">` block."""
     match = re.search(r'<script id="voice-panel">(.*?)</script>', html, re.DOTALL)
-    assert match, "no <script id=\"voice-panel\"> block"
+    assert match, 'no <script id="voice-panel"> block'
     return match.group(1)
 
 
@@ -48,3 +50,137 @@ def test_page_never_parses_data_as_html():
     assert all(value.strip() == '""' for value in assigned), assigned
     for sink in ("outerHTML", "insertAdjacentHTML", "document.write", "DOMParser"):
         assert sink not in html, sink
+
+
+def test_page_phrases_match_server():
+    """The echo filter compares against the server's copy of the page's lines."""
+    script = voice_panel_script(page_html())
+    for phrase in FIXED_PHRASES:
+        assert phrase in script, phrase
+
+
+def test_page_knows_echo_reason():
+    assert ECHO in voice_panel_script(page_html())
+
+
+# --- Part 5: interrupting --------------------------------------------------
+
+
+def function_body(script: str, name: str) -> str:
+    """The text of `function name(...)` up to the next top-level function."""
+    match = re.search(
+        rf"\n        (?:async )?function {name}\(.*?(?=\n        (?:async )?function |\n        // ---|\Z)",
+        script,
+        re.DOTALL,
+    )
+    assert match, f"no function {name}"
+    return match.group(0)
+
+
+def test_interrupt_is_guarded():
+    body = function_body(voice_panel_script(page_html()), "interruptSpeech")
+    assert 'phase !== "speaking"' in body
+    assert "awaitingOk" in body
+
+
+def test_interrupt_marks_log_and_cancels_speech():
+    body = function_body(voice_panel_script(page_html()), "interruptSpeech")
+    assert "(interrupted)" in body
+    assert "speechSynthesis.cancel()" in body
+
+
+def test_key_repeat_ignored_before_interrupt():
+    script = voice_panel_script(page_html())
+    handler = script[script.index('addEventListener("keydown"') :]
+    assert handler.index("event.repeat") < handler.index("interruptSpeech")
+
+
+def test_new_conversation_stops_speech_first():
+    """A reset while he speaks would clear what the echo filter compares with."""
+    script = voice_panel_script(page_html())
+    handler = script[script.index('resetBtn.addEventListener("click"') :]
+    assert handler.index("interruptSpeech") < handler.index("/api/voice/reset")
+
+
+def test_no_turnout_left():
+    assert "turnOut" not in voice_panel_script(page_html())
+
+
+# --- Part 5: headphones mode -------------------------------------------------
+
+
+def const_number(script: str, name: str) -> int:
+    match = re.search(rf"const {name} = (\d+);", script)
+    assert match, name
+    return int(match.group(1))
+
+
+def test_headphones_box_starts_off():
+    html = page_html()
+    box = re.search(r'<input[^>]*id="voice-headphones"[^>]*>', html)
+    assert box and 'autocomplete="off"' in box.group(0)
+    script = voice_panel_script(html)
+    init = function_body(script, "initVoicePanel")
+    assert "headphonesBox.checked = false" in init
+    for storage in ("localStorage", "sessionStorage", "indexedDB"):
+        assert storage not in html
+
+
+def test_during_speech_sends_only_a_flag():
+    script = voice_panel_script(page_html())
+    assert '"X-During-Speech": earlyCut ? "early" : "1"' in script
+    assert const_number(script, "EARLY_CUT_MS") == 1000
+    assert set(re.findall(r'"(X-[\w-]+)"', script)) == {"X-During-Speech"}
+
+
+def test_speakers_auto_off_reads_server_streak():
+    script = voice_panel_script(page_html())
+    assert const_number(script, "ECHO_LIMIT") == 2
+    assert "result.echo_streak >= ECHO_LIMIT" in script
+    assert "sounds like speakers; headphones mode off" in script
+
+
+def test_echo_drop_is_shown_with_a_tone_not_spoken():
+    script = voice_panel_script(page_html())
+    assert "didn't catch that, it sounded like me; say it again" in script
+    assert "speak(ECHO_NOTE" not in script
+    # Shorter than the onset the detector needs, so the tone can't start a clip.
+    assert const_number(script, "TONE_MS") < const_number(script, "MIN_SPEECH_MS")
+
+
+# --- Part 5: the timing line -------------------------------------------------
+
+
+def test_timing_line_labels():
+    body = function_body(voice_panel_script(page_html()), "formatTimings")
+    for label in (
+        '"timing: "',
+        '"end-of-speech "',
+        '"upload "',
+        '"whisper "',
+        '"model+tools (incl. y/N wait) "',
+        '"speech starts "',
+        '" ms"',
+    ):
+        assert label in body, label
+
+
+def test_timing_line_only_for_live_turns():
+    script = voice_panel_script(page_html())
+    assert "formatTimings(" in function_body(script, "runTurn")
+    assert "formatTimings(" not in function_body(script, "initVoicePanel")
+    assert "formatTimings(" not in function_body(script, "resumeRunningTurn")
+
+
+def test_tap_to_interrupt_sends_no_clip():
+    """A quick press that only cuts him off mustn't post a too-short clip
+    (the server would drop anything under 0.4 s)."""
+    script = voice_panel_script(page_html())
+    assert const_number(script, "MIN_HOLD_MS") == 400
+    assert "MIN_HOLD_MS" in function_body(script, "finishHold")
+
+
+def test_timing_line_never_shows_nan():
+    body = function_body(voice_panel_script(page_html()), "formatTimings")
+    assert '"—"' in body
+    assert "Number.isFinite" in body

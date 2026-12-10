@@ -17,7 +17,8 @@ from tests.helpers import (
     wav,
 )
 from voice.confirm import AnnouncingConfirmer, fail_closed
-from voice.turns import SdkAssistant, VoiceSession
+from voice.stt import Transcript
+from voice.turns import AssistantError, SdkAssistant, VoiceSession
 
 pytestmark = pytest.mark.anyio
 
@@ -446,3 +447,254 @@ async def test_sdk_server_error_is_generic_even_if_text_says_limit():
         "error",
         "something went wrong; details in the terminal",
     )
+
+
+# --- the echo filter (Part 5) ------------------------------------------------
+
+DENTIST = "You have the dentist tomorrow at 10."
+
+
+def hears(transcriber: FakeTranscriber, text: str) -> None:
+    transcriber.transcript = Transcript(text, (0.1,))
+
+
+async def test_echo_during_speech_is_dropped_before_ask():
+    transcriber = FakeTranscriber()
+    open_fake = FakeOpener(FakeAssistant(reply=DENTIST))
+    session = VoiceSession(transcriber)
+    async with running(session, open_fake):
+        await session.submit_text("what's tomorrow")
+        hears(transcriber, "the dentist tomorrow at 10")
+        result = await session.submit_audio(tone_wav(), during_speech=True)
+    assert (result.outcome, result.reason) == ("dropped", "sounded like Jarvis")
+    assert result.heard == "the dentist tomorrow at 10"
+    assert open_fake.assistant.asked == ["what's tomorrow"]
+
+
+async def test_real_interruption_during_speech_goes_through():
+    transcriber = FakeTranscriber()
+    open_fake = FakeOpener(FakeAssistant(reply=DENTIST))
+    session = VoiceSession(transcriber)
+    async with running(session, open_fake):
+        await session.submit_text("what's tomorrow")
+        hears(transcriber, "what about Friday")
+        result = await session.submit_audio(tone_wav(), during_speech=True)
+    assert result.outcome == "reply"
+    assert open_fake.assistant.asked == ["what's tomorrow", "what about Friday"]
+
+
+async def test_no_filter_without_flag():
+    transcriber = FakeTranscriber()
+    open_fake = FakeOpener(FakeAssistant(reply=DENTIST))
+    session = VoiceSession(transcriber)
+    async with running(session, open_fake):
+        await session.submit_text("what's tomorrow")
+        hears(transcriber, "the dentist tomorrow at 10")
+        result = await session.submit_audio(tone_wav())
+    assert result.outcome == "reply"
+    assert open_fake.assistant.asked[-1] == "the dentist tomorrow at 10"
+
+
+async def test_echo_of_fixed_phrase_on_first_turn():
+    transcriber = FakeTranscriber("I need your OK in the terminal")
+    open_fake = FakeOpener()
+    session = VoiceSession(transcriber)
+    async with running(session, open_fake):
+        echo = await session.submit_audio(tone_wav(), during_speech=True)
+        hears(transcriber, "what's on tomorrow")
+        real = await session.submit_audio(tone_wav(), during_speech=True)
+    assert (echo.outcome, echo.reason) == ("dropped", "sounded like Jarvis")
+    assert real.outcome == "reply"
+    assert open_fake.assistant.asked == ["what's on tomorrow"]
+
+
+async def test_echo_of_error_phrase():
+    transcriber = FakeTranscriber()
+    limited = AssistantError("rate_limit", usage_limit=True)
+    open_fake = FakeOpener(FakeAssistant(error=limited))
+    session = VoiceSession(transcriber)
+    async with running(session, open_fake):
+        first = await session.submit_text("hi")
+        hears(transcriber, "I couldn't reach Claude usage limit reached")
+        echo = await session.submit_audio(tone_wav(), during_speech=True)
+    assert first.reason == "usage limit reached"
+    assert (echo.outcome, echo.reason) == ("dropped", "sounded like Jarvis")
+    assert open_fake.assistant.asked == ["hi"]
+
+
+async def test_after_reset_only_fixed_phrases_count():
+    transcriber = FakeTranscriber()
+    open_fake = FakeOpener(FakeAssistant(reply=DENTIST))
+    session = VoiceSession(transcriber)
+    async with running(session, open_fake):
+        await session.submit_text("what's tomorrow")
+        assert await session.reset()
+        hears(transcriber, "the dentist tomorrow at 10")
+        old = await session.submit_audio(tone_wav(), during_speech=True)
+        hears(transcriber, "I lost the thread and started a new conversation")
+        fixed = await session.submit_audio(tone_wav(), during_speech=True)
+    assert old.outcome == "reply"
+    assert (fixed.outcome, fixed.reason) == ("dropped", "sounded like Jarvis")
+
+
+# --- timings (Part 5) --------------------------------------------------------
+
+
+class SlowAssistant(FakeAssistant):
+    async def ask(self, text: str) -> str:
+        await anyio.sleep(0.05)
+        return await super().ask(text)
+
+
+async def test_timings_for_audio_reply():
+    session = VoiceSession(FakeTranscriber())
+    async with running(session, FakeOpener(SlowAssistant())):
+        result = await session.submit_audio(tone_wav())
+    t = result.timings
+    assert all(isinstance(t[k], int) for k in ("whisper_ms", "model_ms", "server_ms"))
+    assert t["model_ms"] >= 50
+    assert t["server_ms"] >= t["model_ms"] + t["whisper_ms"]
+
+
+async def test_timings_for_text_turn():
+    session = VoiceSession(FakeTranscriber())
+    async with running(session, FakeOpener()):
+        result = await session.submit_text("hi")
+    assert result.timings["whisper_ms"] is None
+    assert isinstance(result.timings["model_ms"], int)
+
+
+async def test_timings_for_dropped_clips():
+    transcriber = FakeTranscriber("I need your OK in the terminal")
+    session = VoiceSession(transcriber)
+    async with running(session, FakeOpener()):
+        quiet = await session.submit_audio(wav(numpy.zeros(16_000, numpy.int16)))
+        echo = await session.submit_audio(tone_wav(), during_speech=True)
+    assert quiet.timings["whisper_ms"] is None and quiet.timings["model_ms"] is None
+    assert echo.reason == "sounded like Jarvis"
+    assert isinstance(echo.timings["whisper_ms"], int)
+    assert echo.timings["model_ms"] is None
+
+
+async def test_busy_has_no_timings():
+    release = anyio.Event()
+    open_fake = FakeOpener(FakeAssistant(block=release))
+    session = VoiceSession(FakeTranscriber())
+    async with running(session, open_fake), anyio.create_task_group() as tg:
+        tg.start_soon(session.submit_text, "first")
+        await wait_until(lambda: open_fake.assistant.asked == ["first"])
+        busy = await session.submit_text("second")
+        release.set()
+    assert busy.outcome == "busy"
+    assert busy.timings is None
+
+
+async def test_echo_of_error_followed_by_reset_phrase():
+    transcriber = FakeTranscriber()
+    open_fake = FakeOpener(FakeAssistant(block=anyio.Event()))
+    session = VoiceSession(transcriber, turn_timeout=0.05)
+    async with running(session, open_fake):
+        lost = await session.submit_text("hi")
+        hears(transcriber, "timed out I lost the thread")
+        echo = await session.submit_audio(tone_wav(), during_speech=True)
+    assert lost.conversation_reset
+    assert (echo.outcome, echo.reason) == ("dropped", "sounded like Jarvis")
+
+
+# --- the echo streak behind headphones auto-off (Part 5) ---------------------
+#
+# Only early cuts (the page heard a voice within 1 s of his starting) that were
+# dropped as echo count; on speakers his own voice cuts him that fast, every
+# time. Turns in between leave the count alone; a cut-in that goes through
+# resets it.
+
+OKAY_QUESTION = "Okay, want me to add it?"
+
+
+async def test_late_corrections_never_switch_headphones_off():
+    """Dropped, repeated while he's silent and passed, dropped again: real
+    corrections cut in late, so the streak stays 0 and headphones stay on."""
+    transcriber = FakeTranscriber()
+    open_fake = FakeOpener(FakeAssistant(reply=DENTIST))
+    session = VoiceSession(transcriber)
+    async with running(session, open_fake):
+        await session.submit_text("what's tomorrow")
+        hears(transcriber, "the dentist tomorrow at 10")
+        first = await session.submit_audio(tone_wav(), during_speech=True)
+        repeat = await session.submit_audio(tone_wav())
+        again = await session.submit_audio(tone_wav(), during_speech=True)
+    assert first.reason == again.reason == "sounded like Jarvis"
+    assert repeat.outcome == "reply"
+    assert (first.echo_streak, repeat.echo_streak, again.echo_streak) == (0, 0, 0)
+
+
+async def test_speakers_switch_headphones_off_after_two_replies():
+    """On speakers: his reply is cut early and dropped, you ask again (not
+    checked), the next reply is cut early and dropped: the streak reaches 2."""
+    transcriber = FakeTranscriber()
+    open_fake = FakeOpener(FakeAssistant(reply=DENTIST))
+    session = VoiceSession(transcriber)
+    async with running(session, open_fake):
+        await session.submit_text("what's tomorrow")
+        hears(transcriber, "you have the dentist")
+        first = await session.submit_audio(
+            tone_wav(), during_speech=True, early_cut=True
+        )
+        hears(transcriber, "what's on Friday")
+        ask = await session.submit_audio(tone_wav())
+        hears(transcriber, "you have the dentist")
+        second = await session.submit_audio(
+            tone_wav(), during_speech=True, early_cut=True
+        )
+    assert (first.echo_streak, ask.echo_streak, second.echo_streak) == (1, 1, 2)
+
+
+async def test_cut_in_that_goes_through_resets_streak():
+    transcriber = FakeTranscriber()
+    open_fake = FakeOpener(FakeAssistant(reply=DENTIST))
+    session = VoiceSession(transcriber)
+    async with running(session, open_fake):
+        await session.submit_text("what's tomorrow")
+        hears(transcriber, "you have the dentist")
+        first = await session.submit_audio(
+            tone_wav(), during_speech=True, early_cut=True
+        )
+        hears(transcriber, "what about Friday then")
+        real = await session.submit_audio(
+            tone_wav(), during_speech=True, early_cut=True
+        )
+    assert first.echo_streak == 1
+    assert (real.outcome, real.echo_streak) == ("reply", 0)
+
+
+async def test_early_cut_misheard_short_fragment_is_echo():
+    """Whisper hears his "Okay" as "Yeah": no match, but an early cut of one
+    or two words is treated as him, so it never answers his own question."""
+    transcriber = FakeTranscriber()
+    open_fake = FakeOpener(FakeAssistant(reply=OKAY_QUESTION))
+    session = VoiceSession(transcriber)
+    async with running(session, open_fake):
+        await session.submit_text("remind me to call mom")
+        hears(transcriber, "Yeah")
+        early = await session.submit_audio(
+            tone_wav(), during_speech=True, early_cut=True
+        )
+        late = await session.submit_audio(tone_wav(), during_speech=True)
+    assert (early.outcome, early.reason, early.echo_streak) == (
+        "dropped",
+        "sounded like Jarvis",
+        1,
+    )
+    assert late.outcome == "reply"  # a late "Yeah" isn't his word: it's yours
+    assert open_fake.assistant.asked == ["remind me to call mom", "Yeah"]
+
+
+async def test_early_cut_three_words_not_his_go_through():
+    transcriber = FakeTranscriber("what about Friday")
+    open_fake = FakeOpener(FakeAssistant(reply=DENTIST))
+    session = VoiceSession(transcriber)
+    async with running(session, open_fake):
+        result = await session.submit_audio(
+            tone_wav(), during_speech=True, early_cut=True
+        )
+    assert result.outcome == "reply"

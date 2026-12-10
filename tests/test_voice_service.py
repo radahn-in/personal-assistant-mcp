@@ -16,9 +16,10 @@ from starlette.testclient import TestClient
 
 import hud.server
 import voice.test_client
-from tests.helpers import FakeAssistant, FakeOpener, FakeTranscriber
+from tests.helpers import FakeAssistant, FakeOpener, FakeTranscriber, tone_wav
 from voice import service
 from voice.passthrough import SERVER_NAME
+from voice.stt import Transcript
 from voice.turns import STOPPED, VoiceSession
 
 GOOD = {"origin": "http://localhost:8420"}
@@ -369,3 +370,57 @@ def test_importing_service_does_not_load_whisper():
         cwd=hud.server.ROOT,
     )
     assert out.stdout.strip() == "set()"
+
+
+# --- the echo flag (Part 5) ---------------------------------------------------
+
+
+def test_during_speech_header_reaches_session():
+    fake = FakeOpener(FakeAssistant(reply="You have the dentist tomorrow at 10."))
+    with serving(fake) as (client, session, _):
+        client.post("/api/voice/turn", json={"text": "tomorrow?"}, headers=GOOD)
+        session._transcriber.transcript = Transcript(
+            "the dentist tomorrow at 10", (0.1,)
+        )
+        response = client.post(
+            "/api/voice/turn",
+            content=tone_wav(),
+            headers={**GOOD, "content-type": "audio/wav", "x-during-speech": "1"},
+        )
+    body = response.json()
+    assert (body["outcome"], body["reason"]) == ("dropped", "sounded like Jarvis")
+    assert fake.assistant.asked == ["tomorrow?"]
+
+
+def test_during_speech_header_ignored_on_text_turn():
+    fake = FakeOpener(FakeAssistant(reply="I need your OK in the terminal"))
+    with serving(fake) as (client, _, _):
+        response = client.post(
+            "/api/voice/turn",
+            json={"text": "I need your OK in the terminal"},
+            headers={**GOOD, "x-during-speech": "1"},
+        )
+    assert response.json()["outcome"] == "reply"
+    assert fake.assistant.asked == ["I need your OK in the terminal"]
+
+
+def test_status_history_carries_timings():
+    with serving() as (client, _, _):
+        client.post("/api/voice/turn", json={"text": "hi"}, headers=GOOD)
+        history = client.get("/api/voice/status").json()["history"]
+    assert isinstance(history[-1]["timings"], dict)
+    assert isinstance(history[-1]["timings"]["server_ms"], int)
+
+
+@pytest.mark.parametrize(("value", "early"), [("1", False), ("early", True)])
+def test_during_speech_header_values(value, early):
+    fake = FakeOpener(FakeAssistant(reply="Okay, want me to add it?"))
+    with serving(fake) as (client, session, _):
+        client.post("/api/voice/turn", json={"text": "remind me"}, headers=GOOD)
+        session._transcriber.transcript = Transcript("Yeah", (0.1,))
+        body = client.post(
+            "/api/voice/turn",
+            content=tone_wav(),
+            headers={**GOOD, "content-type": "audio/wav", "x-during-speech": value},
+        ).json()
+    assert (body["outcome"] == "dropped") is early
