@@ -177,3 +177,20 @@ async def test_hud_confirmer_close_keeps_a_click_recorded_first():
         with anyio.fail_after(1):
             assert await hud("Delete it?", DELETE_PROMPT) is True
     assert results == [(True, "answered here")]
+
+
+async def test_late_yes_on_board_is_timed_out():
+    # A terminal yes that reaches the board after its deadline is recorded as no.
+    b = QuestionBoard()
+    qid = b.open("Q", DELETE_PROMPT, 0.01)
+    await anyio.sleep(0.02)
+    b.decide(qid, True, "answered in the terminal")
+    assert b.result(qid) == (False, "timed out")
+
+
+async def test_hud_confirmer_times_out_by_itself():
+    b = QuestionBoard()
+    hud = HudConfirmer(b, 0.05)
+    with anyio.fail_after(1):
+        assert await hud("Delete it?", DELETE_PROMPT) is False
+    assert hud.last_reason == "timed out"

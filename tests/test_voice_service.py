@@ -701,3 +701,7 @@ async def test_hold_response_runs_on_exit_when_a_write_fails():
     with anyio.fail_after(GUARD_S), contextlib.suppress(OSError, ClientDisconnect):
         await response(scope, receive, send)
     assert exits == [1]
+
+
+def test_board_decides_before_fail_closed():
+    assert service.HUD_TIMEOUT_S <= voice.test_client.CONFIRM_TIMEOUT_S - 1

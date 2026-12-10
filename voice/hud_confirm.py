@@ -19,6 +19,11 @@ BEAT_S = 1.0
 """How often the held connection writes, so a closed tab is noticed within ~1 s."""
 
 DROPPED_REASON = "tab closed or connection lost"
+TIMED_OUT_REASON = "timed out"
+
+DEADLINE_MARGIN_S = 1.0
+"""The board's deadline is this much earlier than `fail_closed`'s, so anything
+the board accepts reaches `fail_closed` in time: one decision, made here."""
 
 YES_LABELS = {
     "Permanently delete this? [y/N]": "Yes, delete it",
@@ -107,9 +112,12 @@ class QuestionBoard:
             self.decide(qid, False, DROPPED_REASON)
 
     def decide(self, qid: str, yes: bool, reason: str) -> bool:
+        """The one place a question's result is set; a yes after the deadline is no."""
         q = self._open_q(qid)
         if q is None:
             return False
+        if yes and time.monotonic() >= q.deadline:
+            yes, reason = False, TIMED_OUT_REASON
         q.result = (yes, reason)
         q.decided.set()
         return True
@@ -144,10 +152,13 @@ class HudConfirmer:
         try:
             result = None
             while result is None:
-                result = await self._board.wait_result(qid, BEAT_S)
+                left = self._board.seconds_left(qid)
+                if left <= 0:
+                    self._board.decide(qid, False, TIMED_OUT_REASON)
+                result = await self._board.wait_result(qid, min(BEAT_S, max(left, 0.001)))
             return result[0] is True
         finally:
-            self._board.decide(qid, False, "timed out")  # no-op once decided
+            self._board.decide(qid, False, TIMED_OUT_REASON)  # no-op once decided
             result = self._board.result(qid)
             self.last_reason = result[1] if result else None
 

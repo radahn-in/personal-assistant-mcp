@@ -35,7 +35,7 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 
 from hud.server import _build_graph, state_payload
 from voice.confirm import AnnouncingConfirmer, FirstAnswerConfirmer, TerminalConfirmer
-from voice.hud_confirm import BEAT_S, HudConfirmer, QuestionBoard
+from voice.hud_confirm import BEAT_S, DEADLINE_MARGIN_S, HudConfirmer, QuestionBoard
 from voice.libpath import ensure_lib_path
 from voice.passthrough import build_passthrough, open_upstream
 from voice.stt import load_transcriber
@@ -49,6 +49,9 @@ PORT = 8420
 ORIGIN = "http://localhost:8420"
 CANONICAL_HOST = "localhost:8420"
 REDIRECT_HOST = "127.0.0.1:8420"
+
+HUD_TIMEOUT_S = CONFIRM_TIMEOUT_S - DEADLINE_MARGIN_S
+"""The board decides first, so `fail_closed`'s own deadline never overrules it."""
 
 UPSTREAM_START_TIMEOUT_S = 60  # server.py plus its tools must be up by then
 UVICORN_KWARGS = {
@@ -323,7 +326,7 @@ def create_app(
 async def real_worker(session: VoiceSession, board: QuestionBoard) -> None:
     """Connect to server.py, then hold one Claude conversation for the session."""
     asker = FirstAnswerConfirmer(
-        TerminalConfirmer(eof_is_answer=False), HudConfirmer(board, CONFIRM_TIMEOUT_S)
+        TerminalConfirmer(eof_is_answer=False), HudConfirmer(board, HUD_TIMEOUT_S)
     )
     confirmer = AnnouncingConfirmer(asker, session.on_confirm_ask, session.on_confirm_done)
     # The deadline covers start-up only; it is lifted once the session runs.

@@ -474,3 +474,38 @@ async def test_terminal_answer_stands_with_the_real_board(answer, yes):
     assert board._q.result == (yes, "answered in the terminal")  # what the popup shows
     assert seen == [(yes, "terminal")]
     assert shown == []
+
+
+async def test_late_terminal_yes_is_no_everywhere():
+    """One decision at the deadline: the result, popup, terminal and audit all say no."""
+    from voice.hud_confirm import HudConfirmer, QuestionBoard
+
+    board, seen, shown = QuestionBoard(), [], []
+
+    async def late_yes():
+        await anyio.sleep(0.15)  # after the board's deadline, before fail_closed's
+        return "y"
+
+    c = FirstAnswerConfirmer(
+        TerminalConfirmer(read_line=late_yes, write=quiet),
+        HudConfirmer(board, 0.05),
+        write=shown.append,
+        audit=lambda m, y, s: seen.append((y, s)),
+    )
+    with anyio.fail_after(2):
+        result = await fail_closed(c, timeout=0.5)(None, form())
+    assert result.action != "accept"
+    assert board._q.result == (False, "timed out")
+    assert seen == [(False, "timeout")]
+    assert shown == ["no answer in time: no"]
+
+
+async def test_hud_timeout_audits_timeout():
+    seen, shown = [], []
+    hud = FakeHud(answer=False, answer_after=0, reason="timed out")
+    c = FirstAnswerConfirmer(
+        slow_terminal(), hud, write=shown.append, audit=lambda m, y, s: seen.append((y, s))
+    )
+    assert await c("Delete it?", DELETE_PROMPT) is False
+    assert seen == [(False, "timeout")]
+    assert shown == ["no answer in time: no"]

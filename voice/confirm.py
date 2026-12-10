@@ -25,7 +25,7 @@ import anyio
 from mcp_types import ElicitRequestFormParams, ElicitResult
 
 from core.audit_log import log_action
-from voice.hud_confirm import DROPPED_REASON
+from voice.hud_confirm import DROPPED_REASON, TIMED_OUT_REASON
 
 log = logging.getLogger(__name__)
 
@@ -242,8 +242,13 @@ class FirstAnswerConfirmer:
         if side == "terminal":
             self._audit(message, yes, "terminal")
             return yes
+        reason = self._hud.last_reason
+        if reason == TIMED_OUT_REASON:
+            self._write("no answer in time: no")
+            self._audit(message, False, "timeout")
+            return False
         self._write(f"answered in the HUD: {'yes' if yes else 'no'}")
-        dropped = self._hud.last_reason == DROPPED_REASON
+        dropped = reason == DROPPED_REASON
         self._audit(message, yes, "dropped connection" if dropped else "hud")
         return yes
 
