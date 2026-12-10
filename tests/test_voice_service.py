@@ -3,6 +3,8 @@
 Free: the session runs on fakes; nothing starts Claude Code or loads Whisper.
 """
 
+import contextlib
+import json
 import subprocess
 import sys
 import threading
@@ -12,12 +14,14 @@ from contextlib import asynccontextmanager, contextmanager
 
 import anyio
 import pytest
+from starlette.requests import ClientDisconnect
 from starlette.testclient import TestClient
 
 import hud.server
 import voice.test_client
 from tests.helpers import FakeAssistant, FakeOpener, FakeTranscriber, tone_wav
 from voice import service
+from voice.hud_confirm import DROPPED_REASON, QuestionBoard
 from voice.passthrough import SERVER_NAME
 from voice.stt import Transcript
 from voice.turns import STOPPED, VoiceSession
@@ -35,7 +39,7 @@ def hud_data(isolated_data, monkeypatch):
 
 
 @contextmanager
-def serving(open_fake: FakeOpener | None = None, worker=None):
+def serving(open_fake: FakeOpener | None = None, worker=None, board=None):
     """A running app; yields (client, session, open_fake)."""
     open_fake = open_fake or FakeOpener()
     session = VoiceSession(FakeTranscriber())
@@ -44,7 +48,7 @@ def serving(open_fake: FakeOpener | None = None, worker=None):
         async def worker():
             await session.run(open_fake)
 
-    app = service.create_app(session, worker)
+    app = service.create_app(session, worker, board)
     with TestClient(app, base_url="http://localhost:8420") as client:
         yield client, session, open_fake
 
@@ -279,9 +283,9 @@ def test_hanging_upstream_start_becomes_stopped(monkeypatch, caplog):
 
     monkeypatch.setattr(service, "open_upstream", hanging_upstream)
     monkeypatch.setattr(service, "UPSTREAM_START_TIMEOUT_S", 0.1)
-    monkeypatch.setattr(service, "TerminalConfirmer", lambda: None)
+    monkeypatch.setattr(service, "TerminalConfirmer", lambda **kw: None)
     session = VoiceSession(FakeTranscriber())
-    app = service.create_app(session, lambda: service.real_worker(session))
+    app = service.create_app(session, lambda: service.real_worker(session, QuestionBoard()))
     started = time.monotonic()
     with TestClient(app, base_url="http://localhost:8420") as client:
         wait_for(lambda: "voice worker stopped" in caplog.text)
@@ -424,3 +428,246 @@ def test_during_speech_header_values(value, early):
             headers={**GOOD, "content-type": "audio/wav", "x-during-speech": value},
         ).json()
     assert (body["outcome"] == "dropped") is early
+
+
+# --- the HUD's confirm routes -----------------------------------------------------
+# Rule: these tests never run against the real service. Hold streams are driven at
+# the ASGI level or on a uvicorn the test starts itself; /answer is only hit through
+# TestClient, in-process.
+
+DELETE_PROMPT = "Permanently delete this? [y/N]"
+
+
+def board_app(board):
+    session = VoiceSession(FakeTranscriber())
+
+    async def worker():
+        await session.run(FakeOpener())
+
+    return service.create_app(session, worker, board)
+
+
+def answer(client, qid, token, yes):
+    return client.post(
+        f"/api/voice/confirm/{qid}/answer", json={"token": token, "yes": yes}, headers=GOOD
+    )
+
+
+def test_status_shows_question_object():
+    board = QuestionBoard()
+    with serving(board=board) as (client, _, _):
+        assert client.get("/api/voice/status").json()["question"] is None
+        qid = client.portal.call(board.open, 'Delete the task "X"?', DELETE_PROMPT, 60)
+        question = client.get("/api/voice/status").json()["question"]
+    assert question["id"] == qid
+    assert question["message"] == 'Delete the task "X"?'
+    assert question["yes_label"] == "Yes, delete it"
+    assert question["owned"] is False
+
+
+def test_answer_route_ok_and_refusals():
+    board = QuestionBoard()
+    with serving(board=board) as (client, _, _):
+        qid = client.portal.call(board.open, "Q", DELETE_PROMPT, 60)
+        token = client.portal.call(board.claim, qid)
+        assert answer(client, qid, "wrong", True).status_code == 409
+        assert answer(client, "unknown", token, True).status_code == 409
+        assert answer(client, qid, token, True).status_code == 200
+        assert answer(client, qid, token, False).status_code == 409  # double click
+        bad = client.post(f"/api/voice/confirm/{qid}/answer", content=b"nope", headers=GOOD)
+        result = client.portal.call(board.result, qid)
+    assert bad.status_code == 400
+    assert result == (True, "answered here")
+
+
+def test_answer_route_rejects_non_bool_yes():
+    board = QuestionBoard()
+    with serving(board=board) as (client, _, _):
+        qid = client.portal.call(board.open, "Q", DELETE_PROMPT, 60)
+        token = client.portal.call(board.claim, qid)
+        response = answer(client, qid, token, "yes")
+        result = client.portal.call(board.result, qid)
+    assert response.status_code == 400
+    assert result is None
+
+
+def test_late_hold_and_answer_refused():
+    board = QuestionBoard()
+    with serving(board=board) as (client, _, _):
+        qid = client.portal.call(board.open, "Q", DELETE_PROMPT, 0.05)
+        time.sleep(0.1)
+        hold = client.post(f"/api/voice/confirm/{qid}/hold", headers=GOOD)
+        late = answer(client, qid, "anything", True)
+        result = client.portal.call(board.result, qid)
+    assert hold.status_code == 409
+    assert late.status_code == 409
+    assert result is None  # nothing decided it but the HudConfirmer's own timeout
+
+
+@pytest.mark.parametrize("path", ["/api/voice/confirm/x/hold", "/api/voice/confirm/x/answer"])
+@pytest.mark.parametrize("origin", [None, "http://evil.example"])
+def test_confirm_routes_need_origin(path, origin):
+    headers = {} if origin is None else {"origin": origin}
+    with serving(board=QuestionBoard()) as (client, _, _):
+        response = client.post(path, json={"token": "t", "yes": True}, headers=headers)
+    assert response.status_code == 403
+
+
+class AsgiHold:
+    """Drives POST .../hold straight through the ASGI app, like uvicorn would.
+
+    `disconnect()` makes `receive` report `http.disconnect` and later writes fail,
+    as with a closed tab under ASGI spec 2.4.
+    """
+
+    def __init__(self, app, qid):
+        self.app, self.qid = app, qid
+        self.lines: list[dict] = []
+        self.status: int | None = None
+        self.gone = anyio.Event()
+        self._buf = b""
+        self._sent_body = False
+        self.got_line = anyio.Event()
+
+    async def receive(self):
+        if not self._sent_body:
+            self._sent_body = True
+            return {"type": "http.request", "body": b"", "more_body": False}
+        await self.gone.wait()
+        return {"type": "http.disconnect"}
+
+    async def send(self, message):
+        if self.gone.is_set():
+            raise OSError("client gone")
+        if message["type"] == "http.response.start":
+            self.status = message["status"]
+        elif message["type"] == "http.response.body":
+            self._buf += message.get("body", b"")
+            while b"\n" in self._buf:
+                line, self._buf = self._buf.split(b"\n", 1)
+                self.lines.append(json.loads(line))
+                self.got_line.set()
+
+    def disconnect(self):
+        self.gone.set()
+
+    async def run(self):
+        scope = {
+            "type": "http",
+            "asgi": {"version": "3.0", "spec_version": "2.4"},
+            "http_version": "1.1",
+            "method": "POST",
+            "scheme": "http",
+            "path": f"/api/voice/confirm/{self.qid}/hold",
+            "raw_path": f"/api/voice/confirm/{self.qid}/hold".encode(),
+            "query_string": b"",
+            "root_path": "",
+            "headers": [(b"host", b"localhost:8420"), (b"origin", b"http://localhost:8420")],
+            "client": ("127.0.0.1", 50000),
+            "server": ("127.0.0.1", 8420),
+            "state": {},
+        }
+        # Starlette turns the failed write into ClientDisconnect; uvicorn swallows it.
+        with contextlib.suppress(OSError, ClientDisconnect):
+            await self.app(scope, self.receive, self.send)
+
+
+async def wait_lines(hold, n):
+    with anyio.fail_after(GUARD_S):
+        while len(hold.lines) < n:
+            hold.got_line = anyio.Event()
+            await hold.got_line.wait()
+
+
+@pytest.mark.anyio
+async def test_hold_gives_token_then_result():
+    board = QuestionBoard()
+    qid = board.open("Q", DELETE_PROMPT, 60)
+    hold = AsgiHold(board_app(board), qid)
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(hold.run)
+        await wait_lines(hold, 1)
+        token = hold.lines[0]["token"]
+        assert board.answer(qid, token, True)
+        await wait_lines(hold, 2)
+    assert hold.status == 200
+    assert hold.lines[-1] == {"result": "yes", "reason": "answered here"}
+
+
+@pytest.mark.anyio
+async def test_hold_beats_while_waiting():
+    board = QuestionBoard()
+    qid = board.open("Q", DELETE_PROMPT, 60)
+    hold = AsgiHold(board_app(board), qid)
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(hold.run)
+        await wait_lines(hold, 2)
+        assert "beat" in hold.lines[1]
+        board.decide(qid, False, "answered in the terminal")
+        await wait_lines(hold, 3)
+    assert hold.lines[-1] == {"result": "no", "reason": "answered in the terminal"}
+
+
+@pytest.mark.anyio
+async def test_second_hold_is_owned_409():
+    board = QuestionBoard()
+    qid = board.open("Q", DELETE_PROMPT, 60)
+    app = board_app(board)
+    first, second = AsgiHold(app, qid), AsgiHold(app, qid)
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(first.run)
+        await wait_lines(first, 1)
+        with anyio.fail_after(GUARD_S):
+            await second.run()
+        assert second.status == 409
+        assert second.lines == [] or second.lines[0] == {"owned": True}
+        assert board.answer(qid, first.lines[0]["token"], False)
+        await wait_lines(first, 2)
+    assert first.lines[-1] == {"result": "no", "reason": "answered here"}
+
+
+@pytest.mark.anyio
+async def test_hold_drop_is_no_within_a_second():
+    board = QuestionBoard()
+    qid = board.open("Q", DELETE_PROMPT, 60)
+    hold = AsgiHold(board_app(board), qid)
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(hold.run)
+        await wait_lines(hold, 1)
+        hold.disconnect()
+        with anyio.fail_after(1.5):
+            assert await board.wait_result(qid, 1.2) == (False, DROPPED_REASON)
+
+
+@pytest.mark.anyio
+async def test_hold_drop_over_a_real_socket():
+    """A uvicorn this test starts on a free port, never the user's service."""
+    import uvicorn
+
+    board = QuestionBoard()
+    qid = board.open("Q", DELETE_PROMPT, 60)
+    server = uvicorn.Server(
+        uvicorn.Config(board_app(board), host="127.0.0.1", port=0, lifespan="off", log_level="warning")
+    )
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(server.serve)
+        with anyio.fail_after(GUARD_S):
+            while not server.started:
+                await anyio.sleep(0.01)
+        port = server.servers[0].sockets[0].getsockname()[1]
+        stream = await anyio.connect_tcp("127.0.0.1", port)
+        await stream.send(
+            (
+                f"POST /api/voice/confirm/{qid}/hold HTTP/1.1\r\n"
+                "Host: localhost:8420\r\nOrigin: http://localhost:8420\r\n"
+                "Content-Length: 0\r\n\r\n"
+            ).encode()
+        )
+        got = b""
+        with anyio.fail_after(GUARD_S):
+            while b'"token"' not in got:
+                got += await stream.receive()
+        await stream.aclose()  # the tab closes
+        with anyio.fail_after(1.5):
+            assert await board.wait_result(qid, 1.2) == (False, DROPPED_REASON)
+        server.should_exit = True
