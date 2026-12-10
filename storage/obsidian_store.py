@@ -1,10 +1,11 @@
 import re
 from pathlib import Path
 
+from core.paths import data_dir
 from schemas.timeutil import now_utc
 from schemas.vault_schemas import Note, NoteCreate, NoteUpdate
 
-VAULT_PATH = Path(__file__).resolve().parent.parent / "data" / "vault"
+VAULT_PATH = data_dir() / "vault"
 ARCHIVE_PATH = VAULT_PATH / "archive"
 
 

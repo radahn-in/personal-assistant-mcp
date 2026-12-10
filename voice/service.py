@@ -45,10 +45,11 @@ from voice.turns import TurnResult, VoiceSession, open_sdk_assistant
 log = logging.getLogger(__name__)
 
 HOST = "127.0.0.1"
-PORT = 8420
-ORIGIN = "http://localhost:8420"
-CANONICAL_HOST = "localhost:8420"
-REDIRECT_HOST = "127.0.0.1:8420"
+PORT = int(os.environ.get("VOICE_PORT") or 8420)
+"""`VOICE_PORT` moves the service; Claude's own test runs use another port, never 8420."""
+ORIGIN = f"http://localhost:{PORT}"
+CANONICAL_HOST = f"localhost:{PORT}"
+REDIRECT_HOST = f"127.0.0.1:{PORT}"
 
 HUD_TIMEOUT_S = CONFIRM_TIMEOUT_S - DEADLINE_MARGIN_S
 """The board decides first, so `fail_closed`'s own deadline never overrules it."""

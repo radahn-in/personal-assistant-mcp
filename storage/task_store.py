@@ -1,10 +1,10 @@
 import json
-from pathlib import Path
 
+from core.paths import data_dir
 from schemas.task_schemas import Task, TaskCreate, TaskStatus, TaskUpdate
 from schemas.timeutil import now_utc
 
-DATA_PATH = Path(__file__).resolve().parent.parent / "data" / "tasks.json"
+DATA_PATH = data_dir() / "tasks.json"
 
 
 def _read_all() -> list[Task]:

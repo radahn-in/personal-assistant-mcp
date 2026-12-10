@@ -1,9 +1,9 @@
 import json
-from pathlib import Path
 
+from core.paths import data_dir
 from schemas.calendar_schemas import Event, EventCreate, EventUpdate
 
-DATA_PATH = Path(__file__).resolve().parent.parent / "data" / "calendar.json"
+DATA_PATH = data_dir() / "calendar.json"
 
 
 def _read_all() -> list[Event]:

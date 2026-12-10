@@ -4,8 +4,10 @@ from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
+from core.paths import data_dir
+
 ROOT = Path(__file__).resolve().parent.parent
-DATA = ROOT / "data"
+DATA = data_dir()
 VAULT = DATA / "vault"
 
 

@@ -1,8 +1,9 @@
 import json
 from datetime import UTC, datetime
-from pathlib import Path
 
-LOG_PATH = Path(__file__).resolve().parent.parent / "data" / "audit_log.jsonl"
+from core.paths import data_dir
+
+LOG_PATH = data_dir() / "audit_log.jsonl"
 
 
 def log_action(
