@@ -218,9 +218,18 @@ class FirstAnswerConfirmer:
 
         async def ask(side: str, confirmer: Confirmer) -> None:
             answer = await confirmer(message, prompt_line)
-            if not winner:
-                winner.append((side, answer is True))
-                tg.cancel_scope.cancel()
+            if winner:
+                return
+            yes = answer is True
+            if side == "terminal":
+                # Record it on the board *before* cancelling the HUD side, whose
+                # cleanup would otherwise decide "timed out" first. A click the
+                # board already holds came first, and it stands.
+                yes, reason = self._hud.close(yes, "answered in the terminal")
+                if reason != "answered in the terminal":
+                    side = "hud"
+            winner.append((side, yes))
+            tg.cancel_scope.cancel()
 
         try:
             async with anyio.create_task_group() as tg:
@@ -231,11 +240,8 @@ class FirstAnswerConfirmer:
                 self._audit(message, False, "timeout")
         side, yes = winner[0]
         if side == "terminal":
-            # A click the board recorded in the same instant came first: it stands.
-            yes, reason = self._hud.close(yes, "answered in the terminal")
-            if reason == "answered in the terminal":
-                self._audit(message, yes, "terminal")
-                return yes
+            self._audit(message, yes, "terminal")
+            return yes
         self._write(f"answered in the HUD: {'yes' if yes else 'no'}")
         dropped = self._hud.last_reason == DROPPED_REASON
         self._audit(message, yes, "dropped connection" if dropped else "hud")

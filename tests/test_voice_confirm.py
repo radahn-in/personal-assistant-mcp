@@ -441,3 +441,36 @@ async def test_click_recorded_just_before_terminal_answer_wins():
     assert await c("Delete it?", DELETE_PROMPT) is True
     assert shown == ["answered in the HUD: yes"]
     assert seen == [(True, "hud")]
+
+
+# --- with the real board, not a fake: cancellation runs HudConfirmer's cleanup ----
+
+
+async def real_race(terminal_answer):
+    from voice.hud_confirm import HudConfirmer, QuestionBoard
+
+    board, seen, shown = QuestionBoard(), [], []
+
+    async def late_read():
+        await anyio.sleep(0.05)  # let the HUD side open its question first
+        return terminal_answer
+
+    terminal = TerminalConfirmer(read_line=late_read, write=quiet)
+    c = FirstAnswerConfirmer(
+        terminal,
+        HudConfirmer(board, 60),
+        write=shown.append,
+        audit=lambda m, y, s: seen.append((y, s)),
+    )
+    with anyio.fail_after(1):
+        result = await c("Delete it?", DELETE_PROMPT)
+    return result, board, seen, shown
+
+
+@pytest.mark.parametrize(("answer", "yes"), [("y", True), ("n", False)])
+async def test_terminal_answer_stands_with_the_real_board(answer, yes):
+    result, board, seen, shown = await real_race(answer)
+    assert result is yes
+    assert board._q.result == (yes, "answered in the terminal")  # what the popup shows
+    assert seen == [(yes, "terminal")]
+    assert shown == []
