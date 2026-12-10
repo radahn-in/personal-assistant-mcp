@@ -25,6 +25,7 @@ import anyio
 from mcp_types import ElicitRequestFormParams, ElicitResult
 
 from core.audit_log import log_action
+from voice.hud_confirm import DROPPED_REASON
 
 log = logging.getLogger(__name__)
 
@@ -176,9 +177,6 @@ class HudSide(Protocol):
     def close(self, yes: bool, reason: str) -> tuple[bool, str]:
         """Decide the open question unless it already is; returns its actual result."""
         ...
-
-
-DROPPED_REASON = "tab closed or connection lost"
 
 
 def audit_confirm(message: str, yes: bool, source: str) -> None:
