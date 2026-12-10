@@ -149,6 +149,25 @@ def _media_type(request: Request) -> str:
     return request.headers.get("content-type", "").split(";")[0].strip().lower()
 
 
+class HoldResponse(StreamingResponse):
+    """The popup's held stream; `on_exit` runs however it ends.
+
+    Sent in full, cancelled because the client left, or a write that failed:
+    the `finally` here runs in each case, so a closed tab never waits for
+    Python to collect the abandoned generator before it counts as "no".
+    """
+
+    def __init__(self, content: AsyncIterator[str], on_exit: Callable[[], None]) -> None:
+        super().__init__(content, media_type="application/x-ndjson")
+        self._on_exit = on_exit
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            self._on_exit()
+
+
 def _routes(session: VoiceSession, board: QuestionBoard) -> list[Route]:
     def page(request: Request) -> FileResponse:
         return FileResponse(HUD_PAGE, media_type="text/html")
@@ -199,24 +218,22 @@ def _routes(session: VoiceSession, board: QuestionBoard) -> list[Route]:
             return JSONResponse({"error": "not pending"}, status_code=409)
 
         async def lines() -> AsyncIterator[str]:
-            try:
-                yield json.dumps({"token": token}) + "\n"
-                while True:
-                    result = await board.wait_result(qid, BEAT_S)
-                    if result is not None:
-                        yes, reason = result
-                        yield json.dumps(
-                            {"result": "yes" if yes else "no", "reason": reason}
-                        ) + "\n"
-                        return
-                    if await request.is_disconnected():
-                        return
-                    beat = round(board.seconds_left(qid), 1)
-                    yield json.dumps({"beat": beat}) + "\n"
-            finally:
-                board.drop(qid, token)  # a no-op once the question is decided
+            yield json.dumps({"token": token}) + "\n"
+            while True:
+                result = await board.wait_result(qid, BEAT_S)
+                if result is not None:
+                    yes, reason = result
+                    yield json.dumps(
+                        {"result": "yes" if yes else "no", "reason": reason}
+                    ) + "\n"
+                    return
+                # Each beat is a write: on a closed tab it fails, and the
+                # response ends (ASGI 2.4); under 2.3 Starlette cancels it.
+                beat = round(board.seconds_left(qid), 1)
+                yield json.dumps({"beat": beat}) + "\n"
 
-        return StreamingResponse(lines(), media_type="application/x-ndjson")
+        # However the response ends, the drop runs: a no-op once decided.
+        return HoldResponse(lines(), on_exit=lambda: board.drop(qid, token))
 
     async def confirm_answer(request: Request) -> JSONResponse | PlainTextResponse:
         """Only the person at the HUD answers here. Claude Code, or any other

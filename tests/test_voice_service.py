@@ -671,3 +671,33 @@ async def test_hold_drop_over_a_real_socket():
         with anyio.fail_after(1.5):
             assert await board.wait_result(qid, 1.2) == (False, DROPPED_REASON)
         server.should_exit = True
+
+
+@pytest.mark.anyio
+async def test_hold_response_runs_on_exit_when_a_write_fails():
+    """The drop must not depend on Python collecting an abandoned generator."""
+    exits = []
+
+    async def lines():
+        yield "token\n"
+        while True:
+            await anyio.sleep(0.01)
+            yield "beat\n"
+
+    body = lines()  # kept referenced on purpose: no help from garbage collection
+    response = service.HoldResponse(body, on_exit=lambda: exits.append(1))
+    writes = 0
+
+    async def send(message):
+        nonlocal writes
+        writes += 1
+        if writes > 2:
+            raise OSError("client gone")
+
+    async def receive():
+        await anyio.sleep_forever()
+
+    scope = {"type": "http", "asgi": {"version": "3.0", "spec_version": "2.4"}}
+    with anyio.fail_after(GUARD_S), contextlib.suppress(OSError, ClientDisconnect):
+        await response(scope, receive, send)
+    assert exits == [1]
