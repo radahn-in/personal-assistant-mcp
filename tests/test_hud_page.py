@@ -240,3 +240,21 @@ def test_popup_markup():
 def test_question_line_shows_the_message():
     body = function_body(voice_panel_script(page_html()), "showQuestion")
     assert "question.message" in body
+
+
+def test_popup_ignores_old_style_questions():
+    # An older server sends the question as a string: no popup, no hold for it.
+    body = function_body(voice_panel_script(page_html()), "showQuestion")
+    assert 'typeof question === "object"' in body
+
+
+def test_popup_never_reholds_a_failed_question():
+    script = voice_panel_script(page_html())
+    assert "failedHolds.has(question.id)" in function_body(script, "openPopup")
+    assert "failedHolds.add(p.qid)" in function_body(script, "holdQuestion")
+
+
+def test_popup_yes_waits_before_it_can_be_clicked():
+    script = voice_panel_script(page_html())
+    assert const_number(script, "YES_DELAY_MS") >= 400
+    assert "YES_DELAY_MS" in function_body(script, "onHoldLine")

@@ -1178,8 +1178,11 @@
         }
 
         function showQuestion(question) {
-          questionEl.textContent = question ? "asks: " + question.message : "";
-          if (question) openPopup(question);
+          // An older server sends a plain string: show it, but no popup for it.
+          const isObject = Boolean(question) && typeof question === "object";
+          const asked = isObject ? question.message : question;
+          questionEl.textContent = asked ? "asks: " + asked : "";
+          if (isObject && question.id) openPopup(question);
           // The owner's popup ends with its stream's result; a read-only one just closes.
           else if (popup && !popup.owner) closePopup();
         }
@@ -1192,7 +1195,9 @@
         const POPUP_RESULT_MS = 3000;
         const OWNED_TEXT = "Answer it in the other HUD tab or in the terminal.";
         const LOST_TEXT = "connection lost: counted as no";
-        let popup = null; // { qid, token, owner, answered, abort, closeTimer }
+        const YES_DELAY_MS = 400; // a click already on its way can't land on Yes
+        const failedHolds = new Set(); // questions this tab couldn't hold: never retried
+        let popup = null; // { qid, token, owner, answered, ended, abort, closeTimer, yesTimer }
 
         function formatSecondsLeft(seconds) {
           return Math.ceil(seconds) + " s left";
@@ -1206,6 +1211,7 @@
         function closePopup() {
           if (!popup) return;
           clearTimeout(popup.closeTimer);
+          clearTimeout(popup.yesTimer);
           popup.abort.abort();
           popup = null;
           popupEl.hidden = true;
@@ -1213,14 +1219,17 @@
 
         function openPopup(question) {
           if (popup && popup.qid === question.id) return;
+          if (failedHolds.has(question.id)) return;
           closePopup();
           popup = {
             qid: question.id,
             token: null,
             owner: false,
             answered: false,
+            ended: false,
             abort: new AbortController(),
             closeTimer: null,
+            yesTimer: null,
           };
           popupMessageEl.textContent = question.message;
           popupPromptEl.textContent = question.prompt;
@@ -1234,6 +1243,7 @@
 
         function endPopup(p, text) {
           if (popup !== p) return;
+          p.ended = true;
           setPopupButtons(false);
           popupCountdownEl.textContent = "";
           popupNoteEl.textContent = text;
@@ -1245,8 +1255,11 @@
         function onHoldLine(p, line) {
           if ("token" in line) {
             p.token = line.token;
-            setPopupButtons(true);
+            noBtn.disabled = false;
             noBtn.focus();
+            p.yesTimer = setTimeout(() => {
+              if (popup === p && !p.answered && !p.ended) yesBtn.disabled = false;
+            }, YES_DELAY_MS);
           } else if ("beat" in line) {
             popupCountdownEl.textContent = formatSecondsLeft(line.beat);
           } else if ("result" in line) {
@@ -1264,6 +1277,7 @@
               signal: p.abort.signal,
             });
           } catch {
+            failedHolds.add(p.qid);
             endPopup(p, LOST_TEXT);
             return;
           }
@@ -1271,8 +1285,12 @@
           if (!res.ok) {
             const body = await res.json().catch(() => ({}));
             if (popup !== p) return;
-            if (body.owned) popupNoteEl.textContent = OWNED_TEXT; // read-only here
-            else closePopup(); // already decided
+            if (body.owned) {
+              popupNoteEl.textContent = OWNED_TEXT; // read-only here
+            } else {
+              failedHolds.add(p.qid); // decided already, or a server without the route
+              closePopup();
+            }
             return;
           }
           p.owner = true;
