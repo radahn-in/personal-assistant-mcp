@@ -19,10 +19,12 @@ import sys
 import termios
 import unicodedata
 from collections.abc import Awaitable, Callable
-from typing import Any
+from typing import Any, Protocol
 
 import anyio
 from mcp_types import ElicitRequestFormParams, ElicitResult
+
+from core.audit_log import log_action
 
 log = logging.getLogger(__name__)
 
@@ -116,9 +118,15 @@ class TerminalConfirmer:
         self,
         read_line: LineReader | None = None,
         write: Callable[[str], None] = print,
+        eof_is_answer: bool = True,
     ) -> None:
+        """`eof_is_answer=False`: no terminal to read from isn't a "no", it just
+        means the terminal can't answer, so the call waits to be cancelled. Used
+        when racing the HUD, where a service with stdin at /dev/null would
+        otherwise say "no" at once and the popup could never answer."""
         self._read_line = read_line or StdinReader()
         self._write = write
+        self._eof_is_answer = eof_is_answer
         self._lock = anyio.Lock()
 
     async def __call__(self, message: str, prompt_line: str) -> bool:
@@ -127,7 +135,9 @@ class TerminalConfirmer:
             try:
                 line = await self._read_line()
             except (EOFError, OSError):
-                return False
+                line = None
+            if line is None and not self._eof_is_answer:
+                await anyio.sleep_forever()
             return parse_answer(line)
 
 
@@ -154,6 +164,84 @@ class AnnouncingConfirmer:
             return await self._inner(message, prompt_line)
         finally:
             self._on_done()
+
+
+class HudSide(Protocol):
+    """What `FirstAnswerConfirmer` needs from the HUD (`voice.hud_confirm.HudConfirmer`)."""
+
+    last_reason: str | None
+
+    async def __call__(self, message: str, prompt_line: str) -> bool: ...
+
+    def close(self, yes: bool, reason: str) -> tuple[bool, str]:
+        """Decide the open question unless it already is; returns its actual result."""
+        ...
+
+
+DROPPED_REASON = "tab closed or connection lost"
+
+
+def audit_confirm(message: str, yes: bool, source: str) -> None:
+    """One audit line per question: how it was answered, next to the delete it guards."""
+    log_action(
+        "confirm",
+        "voice_confirm",
+        {"question": message},
+        "yes" if yes else "no",
+        {"source": source},
+    )
+
+
+class FirstAnswerConfirmer:
+    """Asks the terminal and the HUD at once; the first answer decides.
+
+    The other side is cancelled: a HUD answer stops the terminal prompt and
+    prints where it was answered, so nobody is left looking at `[y/N]`; a
+    terminal answer closes the popup with that result. A question that neither
+    side answers is ended by `fail_closed`'s deadline, as "no". Each question
+    writes one audit line with its source: terminal, hud, dropped connection
+    or timeout.
+    """
+
+    def __init__(
+        self,
+        terminal: Confirmer,
+        hud: HudSide,
+        write: Callable[[str], None] = print,
+        audit: Callable[[str, bool, str], None] = audit_confirm,
+    ) -> None:
+        self._terminal = terminal
+        self._hud = hud
+        self._write = write
+        self._audit = audit
+
+    async def __call__(self, message: str, prompt_line: str) -> bool:
+        winner: list[tuple[str, bool]] = []
+
+        async def ask(side: str, confirmer: Confirmer) -> None:
+            answer = await confirmer(message, prompt_line)
+            if not winner:
+                winner.append((side, answer is True))
+                tg.cancel_scope.cancel()
+
+        try:
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(ask, "terminal", self._terminal)
+                tg.start_soon(ask, "hud", self._hud)
+        finally:
+            if not winner:
+                self._audit(message, False, "timeout")
+        side, yes = winner[0]
+        if side == "terminal":
+            # A click the board recorded in the same instant came first: it stands.
+            yes, reason = self._hud.close(yes, "answered in the terminal")
+            if reason == "answered in the terminal":
+                self._audit(message, yes, "terminal")
+                return yes
+        self._write(f"answered in the HUD: {'yes' if yes else 'no'}")
+        dropped = self._hud.last_reason == DROPPED_REASON
+        self._audit(message, yes, "dropped connection" if dropped else "hud")
+        return yes
 
 
 ElicitationFn = Callable[[Any, Any], Awaitable[ElicitResult]]

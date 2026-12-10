@@ -8,6 +8,7 @@ from mcp_types import ElicitRequestURLParams, ElicitResult
 
 from tests.helpers import CONFIRM, form
 from voice.confirm import (
+    FirstAnswerConfirmer,
     StdinReader,
     TerminalConfirmer,
     fail_closed,
@@ -291,3 +292,152 @@ async def test_fail_closed_late_true_after_timeout_is_no():
     with anyio.fail_after(5):
         result = await fail_closed(stubborn_yes, timeout=0.1)(None, form())
     assert result.action == "cancel"
+
+
+# --- the terminal raced against the HUD ----------------------------------------
+
+
+class FakeHud:
+    """Stands in for HudConfirmer: answers after a delay, or never (None)."""
+
+    def __init__(self, answer=False, answer_after=None, reason="answered here"):
+        self.answer = answer
+        self.answer_after = answer_after
+        self.reason = reason
+        self.closed = None
+        self.last_reason = None
+        self.decided_first = None  # a click the board recorded before the terminal's answer
+
+    async def __call__(self, message, prompt_line):
+        if self.answer_after is None:
+            await anyio.sleep_forever()
+        await anyio.sleep(self.answer_after)
+        self.last_reason = self.reason
+        return self.answer
+
+    def close(self, yes, reason):
+        """Like the board: returns the question's actual result."""
+        self.closed = (yes, reason)
+        if self.decided_first is not None:
+            self.last_reason = self.decided_first[1]
+            return self.decided_first
+        self.last_reason = reason
+        return (yes, reason)
+
+
+def quiet(_):
+    pass
+
+
+def slow_terminal():
+    async def never():
+        await anyio.sleep_forever()
+
+    return TerminalConfirmer(read_line=never, write=quiet)
+
+
+def eof_terminal():
+    return TerminalConfirmer(read_line=lines(None), write=quiet, eof_is_answer=False)
+
+
+def no_audit(message, yes, source):
+    pass
+
+
+async def test_terminal_eof_steps_out_when_not_an_answer():
+    with anyio.move_on_after(0.1) as scope:
+        await eof_terminal()("Delete it?", DELETE_PROMPT)
+    assert scope.cancel_called
+
+
+async def test_terminal_error_steps_out_when_not_an_answer():
+    t = TerminalConfirmer(read_line=lines(OSError("tty gone")), write=quiet, eof_is_answer=False)
+    with anyio.move_on_after(0.1) as scope:
+        await t("Delete it?", DELETE_PROMPT)
+    assert scope.cancel_called
+
+
+async def test_first_answer_terminal_wins_closes_hud():
+    hud = FakeHud(answer_after=1.0)
+    terminal = TerminalConfirmer(read_line=lines("y"), write=quiet)
+    c = FirstAnswerConfirmer(terminal, hud, write=quiet, audit=no_audit)
+    with anyio.fail_after(0.5):
+        assert await c("Delete it?", DELETE_PROMPT) is True
+    assert hud.closed == (True, "answered in the terminal")
+
+
+async def test_first_answer_hud_wins_tells_terminal():
+    shown = []
+    c = FirstAnswerConfirmer(
+        slow_terminal(), FakeHud(answer=False, answer_after=0), write=shown.append, audit=no_audit
+    )
+    assert await c("Delete it?", DELETE_PROMPT) is False
+    assert shown == ["answered in the HUD: no"]
+
+
+async def test_first_answer_terminal_eof_leaves_hud():
+    c = FirstAnswerConfirmer(
+        eof_terminal(), FakeHud(answer=True, answer_after=0.05), write=quiet, audit=no_audit
+    )
+    assert await c("Delete it?", DELETE_PROMPT) is True
+
+
+async def test_no_terminal_no_tab_still_no_at_timeout():
+    seen = []
+    c = FirstAnswerConfirmer(
+        eof_terminal(),
+        FakeHud(answer_after=None),
+        write=quiet,
+        audit=lambda m, y, s: seen.append((y, s)),
+    )
+    with anyio.fail_after(1.0):
+        result = await fail_closed(c, timeout=0.1)(None, form())
+    assert result.action == "cancel"
+    assert seen == [(False, "timeout")]
+
+
+async def test_hud_answer_prints_terminal_line_and_audits_source():
+    shown, seen = [], []
+    c = FirstAnswerConfirmer(
+        slow_terminal(),
+        FakeHud(answer=True, answer_after=0),
+        write=shown.append,
+        audit=lambda m, y, s: seen.append((m, y, s)),
+    )
+    assert await c("Delete it?", DELETE_PROMPT) is True
+    assert shown == ["answered in the HUD: yes"]
+    assert seen == [("Delete it?", True, "hud")]
+
+
+async def test_audit_source_terminal():
+    seen = []
+    terminal = TerminalConfirmer(read_line=lines("n"), write=quiet)
+    c = FirstAnswerConfirmer(
+        terminal, FakeHud(answer_after=None), write=quiet, audit=lambda m, y, s: seen.append((y, s))
+    )
+    assert await c("Delete it?", DELETE_PROMPT) is False
+    assert seen == [(False, "terminal")]
+
+
+async def test_audit_source_dropped_connection():
+    seen = []
+    hud = FakeHud(answer=False, answer_after=0, reason="tab closed or connection lost")
+    c = FirstAnswerConfirmer(
+        slow_terminal(), hud, write=quiet, audit=lambda m, y, s: seen.append((y, s))
+    )
+    assert await c("Delete it?", DELETE_PROMPT) is False
+    assert seen == [(False, "dropped connection")]
+
+
+async def test_click_recorded_just_before_terminal_answer_wins():
+    # Same tick: the board already holds the click when the terminal's "n" arrives.
+    shown, seen = [], []
+    hud = FakeHud(answer_after=None)
+    hud.decided_first = (True, "answered here")
+    terminal = TerminalConfirmer(read_line=lines("n"), write=quiet)
+    c = FirstAnswerConfirmer(
+        terminal, hud, write=shown.append, audit=lambda m, y, s: seen.append((y, s))
+    )
+    assert await c("Delete it?", DELETE_PROMPT) is True
+    assert shown == ["answered in the HUD: yes"]
+    assert seen == [(True, "hud")]
