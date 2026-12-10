@@ -258,3 +258,10 @@ def test_popup_yes_waits_before_it_can_be_clicked():
     script = voice_panel_script(page_html())
     assert const_number(script, "YES_DELAY_MS") >= 400
     assert "YES_DELAY_MS" in function_body(script, "onHoldLine")
+
+
+def test_popup_yes_is_a_different_colour_from_no():
+    match = re.search(r"#confirm-yes\s*\{([^}]*)\}", page_html())
+    assert match, "no style for #confirm-yes"
+    assert "var(--danger)" in match.group(1)
+    assert "#confirm-no" not in match.group(0)
