@@ -509,3 +509,40 @@ async def test_hud_timeout_audits_timeout():
     assert await c("Delete it?", DELETE_PROMPT) is False
     assert seen == [(False, "timeout")]
     assert shown == ["no answer in time: no"]
+
+
+# --- Ctrl-D at a real terminal is "no"; no terminal at all steps aside -------------
+
+
+async def test_ctrl_d_at_a_real_terminal_is_no():
+    from voice.confirm import terminal_for
+
+    main, tty = os.openpty()
+    try:
+        shown = []
+        terminal = terminal_for(tty, write=shown.append)
+
+        async def press_ctrl_d_after_the_prompt():
+            while not shown:  # anything typed before the question is thrown away
+                await anyio.sleep(0.005)
+            await anyio.sleep(0.02)
+            os.write(main, b"\x04")  # Ctrl-D on an empty line: end of input
+
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(press_ctrl_d_after_the_prompt)
+            with anyio.fail_after(1):
+                assert await terminal("Delete it?", DELETE_PROMPT) is False
+    finally:
+        os.close(main)
+        os.close(tty)
+
+
+async def test_no_terminal_at_all_steps_aside(pipe):
+    from voice.confirm import terminal_for
+
+    r, w = pipe
+    os.close(w)  # like stdin at /dev/null: end of input at once
+    terminal = terminal_for(r, write=quiet)
+    with anyio.move_on_after(0.1) as scope:
+        await terminal("Delete it?", DELETE_PROMPT)
+    assert scope.cancel_called  # still waiting: the HUD or the timeout decides

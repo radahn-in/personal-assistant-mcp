@@ -142,6 +142,22 @@ class TerminalConfirmer:
             return parse_answer(line)
 
 
+def terminal_for(
+    fd: int | None = None, write: Callable[[str], None] = print
+) -> TerminalConfirmer:
+    """The terminal side of the race, for this fd.
+
+    A real terminal: Ctrl-D is an answer, and it's no (part 2's rule).
+    No terminal (stdin at /dev/null or a pipe, as for a background service):
+    end of input only means nobody can answer here, so it steps aside and the
+    HUD or the timeout decides.
+    """
+    fd = sys.stdin.fileno() if fd is None else fd
+    return TerminalConfirmer(
+        read_line=StdinReader(fd), write=write, eof_is_answer=os.isatty(fd)
+    )
+
+
 class AnnouncingConfirmer:
     """Wraps a `Confirmer` so others can see a question is waiting.
 

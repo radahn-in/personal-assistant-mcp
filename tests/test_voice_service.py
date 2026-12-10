@@ -283,7 +283,7 @@ def test_hanging_upstream_start_becomes_stopped(monkeypatch, caplog):
 
     monkeypatch.setattr(service, "open_upstream", hanging_upstream)
     monkeypatch.setattr(service, "UPSTREAM_START_TIMEOUT_S", 0.1)
-    monkeypatch.setattr(service, "TerminalConfirmer", lambda **kw: None)
+    monkeypatch.setattr(service, "terminal_for", lambda: None)
     session = VoiceSession(FakeTranscriber())
     app = service.create_app(session, lambda: service.real_worker(session, QuestionBoard()))
     started = time.monotonic()

@@ -34,7 +34,7 @@ from starlette.routing import Route
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from hud.server import _build_graph, state_payload
-from voice.confirm import AnnouncingConfirmer, FirstAnswerConfirmer, TerminalConfirmer
+from voice.confirm import AnnouncingConfirmer, FirstAnswerConfirmer, terminal_for
 from voice.hud_confirm import BEAT_S, DEADLINE_MARGIN_S, HudConfirmer, QuestionBoard
 from voice.libpath import ensure_lib_path
 from voice.passthrough import build_passthrough, open_upstream
@@ -326,7 +326,7 @@ def create_app(
 async def real_worker(session: VoiceSession, board: QuestionBoard) -> None:
     """Connect to server.py, then hold one Claude conversation for the session."""
     asker = FirstAnswerConfirmer(
-        TerminalConfirmer(eof_is_answer=False), HudConfirmer(board, HUD_TIMEOUT_S)
+        terminal_for(), HudConfirmer(board, HUD_TIMEOUT_S)
     )
     confirmer = AnnouncingConfirmer(asker, session.on_confirm_ask, session.on_confirm_done)
     # The deadline covers start-up only; it is lifted once the session runs.
