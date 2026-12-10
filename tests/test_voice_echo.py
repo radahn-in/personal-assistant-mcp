@@ -40,8 +40,8 @@ def test_stop_words_ignored_in_long_clips():
 
 
 def test_any_candidate_can_match():
-    fixed = "I need your OK in the terminal"
-    assert is_echo("I need your OK in the terminal", [REPLY, fixed])
+    fixed = "I need your OK"
+    assert is_echo("I need your OK", [REPLY, fixed])
 
 
 def test_empty_inputs():

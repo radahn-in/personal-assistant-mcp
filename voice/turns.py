@@ -48,7 +48,7 @@ ECHO = "sounded like Jarvis"
 
 # What the HUD page says aloud besides replies; it keeps identical copies
 # (tests/test_hud_page.py checks). The echo filter compares against these.
-CONFIRM_PHRASE = "I need your OK in the terminal"
+CONFIRM_PHRASE = "I need your OK"
 RESET_PHRASE = "I lost the thread and started a new conversation"
 ERROR_PHRASES = {
     USAGE_LIMIT: "I couldn't reach Claude: usage limit reached",

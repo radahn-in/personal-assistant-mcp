@@ -397,15 +397,15 @@ def test_during_speech_header_reaches_session():
 
 
 def test_during_speech_header_ignored_on_text_turn():
-    fake = FakeOpener(FakeAssistant(reply="I need your OK in the terminal"))
+    fake = FakeOpener(FakeAssistant(reply="I need your OK"))
     with serving(fake) as (client, _, _):
         response = client.post(
             "/api/voice/turn",
-            json={"text": "I need your OK in the terminal"},
+            json={"text": "I need your OK"},
             headers={**GOOD, "x-during-speech": "1"},
         )
     assert response.json()["outcome"] == "reply"
-    assert fake.assistant.asked == ["I need your OK in the terminal"]
+    assert fake.assistant.asked == ["I need your OK"]
 
 
 def test_status_history_carries_timings():

@@ -593,7 +593,7 @@
         const EARLY_CUT_MS = 1000; // a cut-in this soon after he starts is "early" (on speakers, his own voice)
         const ECHO_LIMIT = 2; // echo drops in a row (counted by the server) before headphones mode goes off
 
-        const CONFIRM_PHRASE = "I need your OK in the terminal";
+        const CONFIRM_PHRASE = "I need your OK";
         const RESET_PHRASE = "I lost the thread and started a new conversation";
         const NO_VOICE_NOTE = "No local voice found; replies are shown, not spoken";
         const NOT_RUNNING = "Voice service not running (python -m voice.service)";
@@ -611,7 +611,7 @@
         const STATE_LABELS = {
           transcribing: "transcribing...",
           thinking: "thinking...",
-          awaiting_confirmation: "waiting for your OK in the terminal",
+          awaiting_confirmation: "waiting for your OK",
         };
 
         const holdBtn = document.getElementById("voice-hold");
@@ -738,7 +738,7 @@
         // button cuts him off. The y/N wait is always in "out": the server
         // answers only once the turn has ended.
         let phase = "idle"; // "idle" | "out" | "speaking"
-        let awaitingOk = false; // a delete waits for y/N in the terminal
+        let awaitingOk = false; // a delete or move waits for y/N (popup or terminal)
         let currentTurn = null; // {jarvisRow} of the reply being spoken
         let mic = null; // {ctx, track, frameMs} once the mic is open
         let micStarting = null; // the promise of opening it, made once

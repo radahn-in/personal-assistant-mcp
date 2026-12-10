@@ -29,12 +29,22 @@ def test_page_loads_nothing_from_elsewhere():
 def test_page_has_fixed_phrases():
     html = page_html()
     for phrase in [
-        "I need your OK in the terminal",
+        "I need your OK",
         "usage limit reached",
         "something went wrong; details in the terminal",
         "I lost the thread and started a new conversation",
     ]:
         assert phrase in html
+
+
+def test_confirm_phrase_names_no_place():
+    from voice.turns import CONFIRM_PHRASE
+
+    assert CONFIRM_PHRASE == "I need your OK"
+    assert "in the terminal" not in CONFIRM_PHRASE
+    # The page speaks the same line the echo filter drops: exactly, not a substring.
+    script = voice_panel_script(page_html())
+    assert f'const CONFIRM_PHRASE = "{CONFIRM_PHRASE}";' in script
 
 
 def test_page_uses_only_local_voices():
