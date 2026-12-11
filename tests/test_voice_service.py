@@ -703,5 +703,40 @@ async def test_hold_response_runs_on_exit_when_a_write_fails():
     assert exits == [1]
 
 
+class PausingHold(AsgiHold):
+    """An AsgiHold whose first beat write waits until `release` is set."""
+
+    def __init__(self, app, qid):
+        super().__init__(app, qid)
+        self.in_beat = anyio.Event()
+        self.release = anyio.Event()
+
+    async def send(self, message):
+        if b'"beat"' in message.get("body", b"") and not self.release.is_set():
+            self.in_beat.set()
+            await self.release.wait()
+        await super().send(message)
+
+
+@pytest.mark.anyio
+async def test_hold_ends_with_its_own_result_after_a_new_question():
+    """Decided mid-beat, then replaced: the stream still ends with its own result."""
+    board = QuestionBoard()
+    qid = board.open("Q", DELETE_PROMPT, 60)
+    hold = PausingHold(board_app(board), qid)
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(hold.run)
+        with anyio.fail_after(GUARD_S):
+            await hold.in_beat.wait()
+        board.decide(qid, False, "answered in the terminal")
+        board.open("Q2", DELETE_PROMPT, 60)
+        hold.release.set()
+        with anyio.fail_after(GUARD_S):
+            while not (hold.lines and "result" in hold.lines[-1]):
+                await wait_lines(hold, len(hold.lines) + 1)
+    assert hold.lines[-1] == {"result": "no", "reason": "answered in the terminal"}
+    assert len(hold.lines) <= 3  # token, the paused beat, the result
+
+
 def test_board_decides_before_fail_closed():
     assert service.HUD_TIMEOUT_S <= voice.test_client.CONFIRM_TIMEOUT_S - 1
