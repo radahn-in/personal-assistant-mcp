@@ -3,6 +3,17 @@
 An MCP server that gives Claude a task list, a calendar and an Obsidian-style
 vault of notes. Data lives in `data/` (not tracked).
 
+![The HUD: tasks, calendar, recent activity and the vault graph.](https://hackandhost.dev/blog/jarvis-hud.png)
+
+## Write-up
+
+How it was built, and why it works the way it does, is written up on
+[hackandhost.dev](https://hackandhost.dev):
+
+1. [A personal assistant MCP server in Python](https://hackandhost.dev/blog/personal-assistant-mcp-server/)
+2. [Confirmations the model can't skip](https://hackandhost.dev/blog/jarvis-part-2-confirmations-the-model-cant-skip/)
+3. [Talking to it, and talking over it](https://hackandhost.dev/blog/jarvis-part-3-talking-to-it/)
+
 ## Run it
 
 ```sh
@@ -14,10 +25,10 @@ claude                     # picks up .mcp.json; approve the server once
 
 ## Tools
 
-| Area     | Tools |
-|----------|-------|
-| Tasks    | `create_task`, `get_tasks`, `mark_task_done`, `remove_task` |
-| Calendar | `create_event`, `get_events`, `edit_event` (title/notes), `reschedule_event`, `remove_event` |
+| Area     | Tools                                                                                                           |
+| -------- | --------------------------------------------------------------------------------------------------------------- |
+| Tasks    | `create_task`, `get_tasks`, `mark_task_done`, `remove_task`                                                     |
+| Calendar | `create_event`, `get_events`, `edit_event` (title/notes), `reschedule_event`, `remove_event`                    |
 | Vault    | `create_note`, `get_note`, `edit_note`, `remove_note` (archives), `find_notes`, `list_all_notes`, `check_links` |
 
 ## Confirmations
@@ -49,11 +60,7 @@ them to the model under the same `mcp__personal-assistant__*` names.
 When a delete or reschedule needs your OK, the question comes to this
 terminal:
 
-```
-Confirmation requested by personal-assistant:
-"Delete the task \"Test task\" (2099939d)? This can't be undone."
-Permanently delete this? [y/N]
-```
+![The terminal asking "Permanently delete this? [y/N]" for a task.](https://hackandhost.dev/blog/jarvis-terminal-confirm.png)
 
 Only `y` or `yes` (any case, surrounding spaces allowed) counts as yes.
 Anything else counts as no, and so do end of input (Ctrl-D), an error, an
@@ -80,17 +87,44 @@ Then open `http://localhost:8420` (not `127.0.0.1`, which redirects there).
 Hold the mic button or Space to talk, or switch on continuous mode. Only the
 HUD page on this machine may start a turn.
 
+![The voice panel after two spoken questions, with what Whisper heard, the replies and a timing line for each turn.](https://hackandhost.dev/blog/jarvis-voice-panel.png)
+
 Spoken clips are transcribed on this machine with faster-whisper. The model
 downloads once, on first use (about 1.5 GB). `VOICE_STT_DEVICE` picks the
 device: `auto` (default), `cuda` or `cpu`. With `auto`, a GPU that won't load
 falls back to the CPU and the service prints
 `GPU speech-to-text unavailable (...); using CPU`.
 
-Delete and reschedule questions are still asked in the terminal running
-`voice.service`: answer the `[y/N]` there, as with the voice client.
+Replies are spoken only with voices that run on your machine (`localService`
+in the browser). If there are none, replies are shown but not spoken.
+
+### Confirming in the HUD
+
+Delete and reschedule questions appear as a popup in the HUD and in the
+terminal running `voice.service`; whichever you answer first decides.
+
+![The HUD popup asking to delete a task, with the seconds left, No and a red "Yes, delete it".](https://hackandhost.dev/blog/jarvis-hud-confirm-popup.png)
+
+Yes needs a mouse click on the popup, or `y` in the terminal. Escape,
+closing the tab, a dropped connection, Ctrl-D at the terminal, or no answer
+within 60 seconds all count as no. Each answer is written to the audit log
+with where it came from: terminal, HUD, timeout or dropped connection.
+
+Only a person at the HUD may answer through the popup's route
+(`/api/voice/confirm/{id}/answer`). The Origin check stops other websites,
+but not programs on this machine, so no script, test or agent should ever
+post to it.
 
 The speech tests in `tests/test_voice_live.py` need two clips recorded first;
 see `tests/fixtures/README.md`.
+
+## Settings
+
+| Variable           | Default | What it does                                                                                |
+| ------------------ | ------- | ------------------------------------------------------------------------------------------- |
+| `PA_DATA_DIR`      | `data/` | Where tasks, calendar, vault and audit log live. Point test runs at a scratch folder.       |
+| `VOICE_PORT`       | `8420`  | The voice service's port. Use another one for test runs, so they don't clash with your HUD. |
+| `VOICE_STT_DEVICE` | `auto`  | Speech-to-text device: `auto`, `cuda` or `cpu`.                                             |
 
 ## Times
 
