@@ -221,10 +221,15 @@ def _routes(session: VoiceSession, board: QuestionBoard) -> list[Route]:
                 return JSONResponse({"owned": True}, status_code=409)
             return JSONResponse({"error": "not pending"}, status_code=409)
 
+        question = board.get(qid)  # just claimed, so this is it
+        assert question is not None
+
         async def lines() -> AsyncIterator[str]:
             yield json.dumps({"token": token}) + "\n"
             while True:
-                result = await board.wait_result(qid, BEAT_S)
+                # Its own question, not the board's slot: a newer question
+                # must never leave this stream without its result.
+                result = await question.wait_result(BEAT_S)
                 if result is not None:
                     yes, reason = result
                     yield json.dumps(
@@ -233,7 +238,7 @@ def _routes(session: VoiceSession, board: QuestionBoard) -> list[Route]:
                     return
                 # Each beat is a write: on a closed tab it fails, and the
                 # response ends (ASGI 2.4); under 2.3 Starlette cancels it.
-                beat = round(board.seconds_left(qid), 1)
+                beat = round(question.seconds_left(), 1)
                 yield json.dumps({"beat": beat}) + "\n"
 
         # However the response ends, the drop runs: a no-op once decided.

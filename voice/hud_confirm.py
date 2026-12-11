@@ -47,6 +47,14 @@ class PendingQuestion:
     result: tuple[bool, str] | None = None
     decided: anyio.Event = field(default_factory=anyio.Event)
 
+    def seconds_left(self) -> float:
+        return max(0.0, self.deadline - time.monotonic())
+
+    async def wait_result(self, timeout: float) -> tuple[bool, str] | None:
+        with anyio.move_on_after(timeout):
+            await self.decided.wait()
+        return self.result
+
 
 class QuestionBoard:
     """At most one open question; the last decided one is kept for its stream."""
@@ -80,11 +88,18 @@ class QuestionBoard:
             "owned": q.owner_token is not None,
         }
 
-    def seconds_left(self, qid: str) -> float:
+    def get(self, qid: str) -> PendingQuestion | None:
+        """This question, open or decided, while it is still the board's last one.
+
+        A held stream keeps the object, so it ends with its own result even
+        after a newer question has taken the board's place.
+        """
         q = self._q
-        if q is None or q.id != qid:
-            return 0.0
-        return max(0.0, q.deadline - time.monotonic())
+        return q if q is not None and q.id == qid else None
+
+    def seconds_left(self, qid: str) -> float:
+        q = self.get(qid)
+        return 0.0 if q is None else q.seconds_left()
 
     def claim(self, qid: str) -> str | None:
         q = self._open_q(qid)
@@ -129,12 +144,8 @@ class QuestionBoard:
         return q.result
 
     async def wait_result(self, qid: str, timeout: float) -> tuple[bool, str] | None:
-        q = self._q
-        if q is None or q.id != qid:
-            return None
-        with anyio.move_on_after(timeout):
-            await q.decided.wait()
-        return q.result
+        q = self.get(qid)
+        return None if q is None else await q.wait_result(timeout)
 
 
 class HudConfirmer:

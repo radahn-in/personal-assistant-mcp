@@ -1200,6 +1200,8 @@
         const POPUP_RESULT_MS = 3000;
         const OWNED_TEXT = "Answer it in the other HUD tab or in the terminal.";
         const LOST_TEXT = "connection lost: counted as no";
+        // The hold never reached the server, so nothing was decided there.
+        const UNREACHED_TEXT = "couldn't reach the server: the terminal or the timeout decides";
         const YES_DELAY_MS = 400; // a click already on its way can't land on Yes
         const failedHolds = new Set(); // questions this tab couldn't hold: never retried
         let popup = null; // { qid, token, owner, answered, ended, abort, closeTimer, yesTimer }
@@ -1283,7 +1285,7 @@
             });
           } catch {
             failedHolds.add(p.qid);
-            endPopup(p, LOST_TEXT);
+            endPopup(p, UNREACHED_TEXT);
             return;
           }
           if (popup !== p) return;

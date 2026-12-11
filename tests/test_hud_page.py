@@ -227,6 +227,15 @@ def test_popup_lost_connection_text():
     assert "connection lost: counted as no" in voice_panel_script(page_html())
 
 
+def test_popup_unreached_hold_is_not_called_a_no():
+    """A hold that never reached the server decided nothing: don't say "no"."""
+    script = voice_panel_script(page_html())
+    assert "couldn't reach the server: the terminal or the timeout decides" in script
+    hold = script.split("async function holdQuestion", 1)[1]
+    fetch_fail = hold.split("} catch {", 1)[1].split("return;", 1)[0]
+    assert "UNREACHED_TEXT" in fetch_fail and "LOST_TEXT" not in fetch_fail
+
+
 def test_popup_result_shown_for_3_s():
     assert const_number(voice_panel_script(page_html()), "POPUP_RESULT_MS") == 3000
 
