@@ -214,6 +214,53 @@
         white-space: pre-wrap;
       }
 
+      #confirm-popup {
+        position: fixed;
+        inset: 0;
+        background: rgba(0, 0, 0, 0.6);
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        z-index: 10;
+      }
+
+      #confirm-popup[hidden] {
+        display: none;
+      }
+
+      .confirm-box {
+        background: var(--panel);
+        border: 2px solid var(--warn);
+        border-radius: 6px;
+        padding: 16px 20px;
+        max-width: 520px;
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+      }
+
+      #confirm-message {
+        color: var(--warn);
+        font-size: 14px;
+        white-space: pre-wrap;
+        overflow-wrap: anywhere;
+      }
+
+      #confirm-prompt {
+        font-size: 13px;
+      }
+
+      #confirm-yes {
+        color: var(--danger);
+        border-color: var(--danger);
+      }
+
+      #confirm-countdown,
+      #confirm-note {
+        color: var(--dim);
+        font-size: 12px;
+      }
+
       #voice-note {
         color: var(--dim);
         font-size: 11px;
@@ -329,6 +376,18 @@
         <div id="voice-log"></div>
         <div class="voice-footer">
           <button type="button" class="voice-button" id="voice-reset">New conversation</button>
+        </div>
+      </div>
+      <div id="confirm-popup" role="dialog" aria-modal="true" aria-labelledby="confirm-message" hidden>
+        <div class="confirm-box">
+          <div id="confirm-message"></div>
+          <div id="confirm-prompt"></div>
+          <div id="confirm-countdown"></div>
+          <div id="confirm-note"></div>
+          <div class="voice-row">
+            <button type="button" class="voice-button" id="confirm-no">No</button>
+            <button type="button" class="voice-button" id="confirm-yes">Yes</button>
+          </div>
         </div>
       </div>
       <div class="panel">
@@ -593,7 +652,7 @@
         const EARLY_CUT_MS = 1000; // a cut-in this soon after he starts is "early" (on speakers, his own voice)
         const ECHO_LIMIT = 2; // echo drops in a row (counted by the server) before headphones mode goes off
 
-        const CONFIRM_PHRASE = "I need your OK in the terminal";
+        const CONFIRM_PHRASE = "I need your OK";
         const RESET_PHRASE = "I lost the thread and started a new conversation";
         const NO_VOICE_NOTE = "No local voice found; replies are shown, not spoken";
         const NOT_RUNNING = "Voice service not running (python -m voice.service)";
@@ -611,7 +670,7 @@
         const STATE_LABELS = {
           transcribing: "transcribing...",
           thinking: "thinking...",
-          awaiting_confirmation: "waiting for your OK in the terminal",
+          awaiting_confirmation: "waiting for your OK",
         };
 
         const holdBtn = document.getElementById("voice-hold");
@@ -625,6 +684,13 @@
         const noteEl = document.getElementById("voice-note");
         const logEl = document.getElementById("voice-log");
         const resetBtn = document.getElementById("voice-reset");
+        const popupEl = document.getElementById("confirm-popup");
+        const popupMessageEl = document.getElementById("confirm-message");
+        const popupPromptEl = document.getElementById("confirm-prompt");
+        const popupCountdownEl = document.getElementById("confirm-countdown");
+        const popupNoteEl = document.getElementById("confirm-note");
+        const noBtn = document.getElementById("confirm-no");
+        const yesBtn = document.getElementById("confirm-yes");
 
         // --- pure audio helpers -----------------------------------------------
 
@@ -738,7 +804,7 @@
         // button cuts him off. The y/N wait is always in "out": the server
         // answers only once the turn has ended.
         let phase = "idle"; // "idle" | "out" | "speaking"
-        let awaitingOk = false; // a delete waits for y/N in the terminal
+        let awaitingOk = false; // a delete or move waits for y/N (popup or terminal)
         let currentTurn = null; // {jarvisRow} of the reply being spoken
         let mic = null; // {ctx, track, frameMs} once the mic is open
         let micStarting = null; // the promise of opening it, made once
@@ -1117,8 +1183,169 @@
         }
 
         function showQuestion(question) {
-          questionEl.textContent = question ? "asks: " + question : "";
+          // An older server sends a plain string: show it, but no popup for it.
+          const isObject = Boolean(question) && typeof question === "object";
+          const asked = isObject ? question.message : question;
+          questionEl.textContent = asked ? "asks: " + asked : "";
+          if (isObject && question.id) openPopup(question);
+          // The owner's popup ends with its stream's result; a read-only one just closes.
+          else if (popup && !popup.owner) closePopup();
         }
+
+        // --- the confirm popup --------------------------------------------------
+        // The tab that opens the held connection owns the question; its token is
+        // what lets a click answer. Yes counts only for a pointer click. Every
+        // other ending (No, Escape, timeout, reload, a dropped connection) is no.
+
+        const POPUP_RESULT_MS = 3000;
+        const OWNED_TEXT = "Answer it in the other HUD tab or in the terminal.";
+        const LOST_TEXT = "connection lost: counted as no";
+        const YES_DELAY_MS = 400; // a click already on its way can't land on Yes
+        const failedHolds = new Set(); // questions this tab couldn't hold: never retried
+        let popup = null; // { qid, token, owner, answered, ended, abort, closeTimer, yesTimer }
+
+        function formatSecondsLeft(seconds) {
+          return Math.ceil(seconds) + " s left";
+        }
+
+        function setPopupButtons(enabled) {
+          noBtn.disabled = !enabled;
+          yesBtn.disabled = !enabled;
+        }
+
+        function closePopup() {
+          if (!popup) return;
+          clearTimeout(popup.closeTimer);
+          clearTimeout(popup.yesTimer);
+          popup.abort.abort();
+          popup = null;
+          popupEl.hidden = true;
+        }
+
+        function openPopup(question) {
+          if (popup && popup.qid === question.id) return;
+          if (failedHolds.has(question.id)) return;
+          closePopup();
+          popup = {
+            qid: question.id,
+            token: null,
+            owner: false,
+            answered: false,
+            ended: false,
+            abort: new AbortController(),
+            closeTimer: null,
+            yesTimer: null,
+          };
+          popupMessageEl.textContent = question.message;
+          popupPromptEl.textContent = question.prompt;
+          yesBtn.textContent = question.yes_label;
+          popupCountdownEl.textContent = formatSecondsLeft(question.seconds_left);
+          popupNoteEl.textContent = "";
+          setPopupButtons(false);
+          popupEl.hidden = false;
+          holdQuestion(popup);
+        }
+
+        function endPopup(p, text) {
+          if (popup !== p) return;
+          p.ended = true;
+          setPopupButtons(false);
+          popupCountdownEl.textContent = "";
+          popupNoteEl.textContent = text;
+          p.closeTimer = setTimeout(() => {
+            if (popup === p) closePopup();
+          }, POPUP_RESULT_MS);
+        }
+
+        function onHoldLine(p, line) {
+          if ("token" in line) {
+            p.token = line.token;
+            noBtn.disabled = false;
+            noBtn.focus();
+            p.yesTimer = setTimeout(() => {
+              if (popup === p && !p.answered && !p.ended) yesBtn.disabled = false;
+            }, YES_DELAY_MS);
+          } else if ("beat" in line) {
+            popupCountdownEl.textContent = formatSecondsLeft(line.beat);
+          } else if ("result" in line) {
+            endPopup(p, "answered: " + line.result + " (" + line.reason + ")");
+            return true;
+          }
+          return false;
+        }
+
+        async function holdQuestion(p) {
+          let res;
+          try {
+            res = await fetch(`/api/voice/confirm/${encodeURIComponent(p.qid)}/hold`, {
+              method: "POST",
+              signal: p.abort.signal,
+            });
+          } catch {
+            failedHolds.add(p.qid);
+            endPopup(p, LOST_TEXT);
+            return;
+          }
+          if (popup !== p) return;
+          if (!res.ok) {
+            const body = await res.json().catch(() => ({}));
+            if (popup !== p) return;
+            if (body.owned) {
+              popupNoteEl.textContent = OWNED_TEXT; // read-only here
+            } else {
+              failedHolds.add(p.qid); // decided already, or a server without the route
+              closePopup();
+            }
+            return;
+          }
+          p.owner = true;
+          const reader = res.body.getReader();
+          const decoder = new TextDecoder();
+          let buffer = "";
+          try {
+            for (;;) {
+              const { value, done } = await reader.read();
+              if (done) break;
+              buffer += decoder.decode(value, { stream: true });
+              let newline;
+              while ((newline = buffer.indexOf("\n")) >= 0) {
+                const line = JSON.parse(buffer.slice(0, newline));
+                buffer = buffer.slice(newline + 1);
+                if (popup !== p || onHoldLine(p, line)) return;
+              }
+            }
+          } catch {
+            // Aborted or dropped: the server counts a drop as no.
+          }
+          endPopup(p, LOST_TEXT);
+        }
+
+        async function sendAnswer(yes) {
+          const p = popup;
+          if (!p || !p.token || p.answered) return;
+          p.answered = true;
+          setPopupButtons(false);
+          try {
+            await fetch(`/api/voice/confirm/${encodeURIComponent(p.qid)}/answer`, {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ token: p.token, yes }),
+            });
+          } catch {
+            // The held connection reports how the question ended.
+          }
+        }
+
+        yesBtn.addEventListener("click", (event) => {
+          if (event.detail > 0) sendAnswer(true);
+        });
+        noBtn.addEventListener("click", () => sendAnswer(false));
+        document.addEventListener("keydown", (event) => {
+          if (!popupEl.hidden && event.key === "Escape") {
+            event.preventDefault();
+            sendAnswer(false);
+          }
+        });
 
         // Polls status until `turn.polling` goes false.
         async function pollTurnStatus(turn) {

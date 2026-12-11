@@ -29,12 +29,22 @@ def test_page_loads_nothing_from_elsewhere():
 def test_page_has_fixed_phrases():
     html = page_html()
     for phrase in [
-        "I need your OK in the terminal",
+        "I need your OK",
         "usage limit reached",
         "something went wrong; details in the terminal",
         "I lost the thread and started a new conversation",
     ]:
         assert phrase in html
+
+
+def test_confirm_phrase_names_no_place():
+    from voice.turns import CONFIRM_PHRASE
+
+    assert CONFIRM_PHRASE == "I need your OK"
+    assert "in the terminal" not in CONFIRM_PHRASE
+    # The page speaks the same line the echo filter drops: exactly, not a substring.
+    script = voice_panel_script(page_html())
+    assert f'const CONFIRM_PHRASE = "{CONFIRM_PHRASE}";' in script
 
 
 def test_page_uses_only_local_voices():
@@ -184,3 +194,74 @@ def test_timing_line_never_shows_nan():
     body = function_body(voice_panel_script(page_html()), "formatTimings")
     assert '"—"' in body
     assert "Number.isFinite" in body
+
+
+# --- Part 6: the confirm popup ---------------------------------------------------
+
+
+def test_popup_yes_needs_pointer_click():
+    script = voice_panel_script(page_html())
+    # Space or Enter on a focused button fires a click with detail 0: never a yes.
+    assert re.search(
+        r'yesBtn\.addEventListener\("click", \(event\) => \{\s*if \(event\.detail > 0\) sendAnswer\(true\);',
+        script,
+    )
+
+
+def test_popup_escape_means_no():
+    script = voice_panel_script(page_html())
+    assert re.search(r'event\.key === "Escape"[^}]*sendAnswer\(false\)', script, re.DOTALL)
+
+
+def test_popup_uses_hold_and_answer_routes_by_post():
+    script = voice_panel_script(page_html())
+    assert "/hold`" in script and "/answer`" in script
+    assert script.count('method: "POST"') >= 2
+
+
+def test_popup_owned_text():
+    assert "Answer it in the other HUD tab or in the terminal." in page_html()
+
+
+def test_popup_lost_connection_text():
+    assert "connection lost: counted as no" in voice_panel_script(page_html())
+
+
+def test_popup_result_shown_for_3_s():
+    assert const_number(voice_panel_script(page_html()), "POPUP_RESULT_MS") == 3000
+
+
+def test_popup_markup():
+    html = page_html()
+    for el in ('id="confirm-popup"', 'id="confirm-message"', 'id="confirm-no"', 'id="confirm-yes"'):
+        assert el in html, el
+
+
+def test_question_line_shows_the_message():
+    body = function_body(voice_panel_script(page_html()), "showQuestion")
+    assert "question.message" in body
+
+
+def test_popup_ignores_old_style_questions():
+    # An older server sends the question as a string: no popup, no hold for it.
+    body = function_body(voice_panel_script(page_html()), "showQuestion")
+    assert 'typeof question === "object"' in body
+
+
+def test_popup_never_reholds_a_failed_question():
+    script = voice_panel_script(page_html())
+    assert "failedHolds.has(question.id)" in function_body(script, "openPopup")
+    assert "failedHolds.add(p.qid)" in function_body(script, "holdQuestion")
+
+
+def test_popup_yes_waits_before_it_can_be_clicked():
+    script = voice_panel_script(page_html())
+    assert const_number(script, "YES_DELAY_MS") >= 400
+    assert "YES_DELAY_MS" in function_body(script, "onHoldLine")
+
+
+def test_popup_yes_is_a_different_colour_from_no():
+    match = re.search(r"#confirm-yes\s*\{([^}]*)\}", page_html())
+    assert match, "no style for #confirm-yes"
+    assert "var(--danger)" in match.group(1)
+    assert "#confirm-no" not in match.group(0)

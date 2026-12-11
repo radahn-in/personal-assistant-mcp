@@ -496,7 +496,7 @@ async def test_no_filter_without_flag():
 
 
 async def test_echo_of_fixed_phrase_on_first_turn():
-    transcriber = FakeTranscriber("I need your OK in the terminal")
+    transcriber = FakeTranscriber("I need your OK")
     open_fake = FakeOpener()
     session = VoiceSession(transcriber)
     async with running(session, open_fake):
@@ -565,7 +565,7 @@ async def test_timings_for_text_turn():
 
 
 async def test_timings_for_dropped_clips():
-    transcriber = FakeTranscriber("I need your OK in the terminal")
+    transcriber = FakeTranscriber("I need your OK")
     session = VoiceSession(transcriber)
     async with running(session, FakeOpener()):
         quiet = await session.submit_audio(wav(numpy.zeros(16_000, numpy.int16)))

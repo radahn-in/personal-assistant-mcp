@@ -7,6 +7,7 @@ pass-through tools in `voice/passthrough.py`. When the server asks "are you
 sure?", the question comes here and you answer y/N in this terminal.
 """
 
+import os
 import sys
 from contextlib import AsyncExitStack
 from pathlib import Path
@@ -78,10 +79,13 @@ def build_options(
 def server_params() -> StdioServerParameters:
     # This Python, not `uv run`: we already run in the project's environment,
     # and `uv run` may resolve or install first, inside the start-up limit.
+    # The MCP client passes on only a few variables; the data folder must go too.
+    data = os.environ.get("PA_DATA_DIR")
     return StdioServerParameters(
         command=sys.executable,
         args=[str(REPO_ROOT / "server.py")],
         cwd=REPO_ROOT,
+        env={"PA_DATA_DIR": data} if data else None,
     )
 
 

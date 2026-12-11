@@ -28,12 +28,14 @@ from starlette.responses import (
     JSONResponse,
     PlainTextResponse,
     RedirectResponse,
+    StreamingResponse,
 )
 from starlette.routing import Route
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from hud.server import _build_graph, state_payload
-from voice.confirm import AnnouncingConfirmer, TerminalConfirmer
+from voice.confirm import AnnouncingConfirmer, FirstAnswerConfirmer, terminal_for
+from voice.hud_confirm import BEAT_S, DEADLINE_MARGIN_S, HudConfirmer, QuestionBoard
 from voice.libpath import ensure_lib_path
 from voice.passthrough import build_passthrough, open_upstream
 from voice.stt import load_transcriber
@@ -43,10 +45,14 @@ from voice.turns import TurnResult, VoiceSession, open_sdk_assistant
 log = logging.getLogger(__name__)
 
 HOST = "127.0.0.1"
-PORT = 8420
-ORIGIN = "http://localhost:8420"
-CANONICAL_HOST = "localhost:8420"
-REDIRECT_HOST = "127.0.0.1:8420"
+PORT = int(os.environ.get("VOICE_PORT") or 8420)
+"""`VOICE_PORT` moves the service; Claude's own test runs use another port, never 8420."""
+ORIGIN = f"http://localhost:{PORT}"
+CANONICAL_HOST = f"localhost:{PORT}"
+REDIRECT_HOST = f"127.0.0.1:{PORT}"
+
+HUD_TIMEOUT_S = CONFIRM_TIMEOUT_S - DEADLINE_MARGIN_S
+"""The board decides first, so `fail_closed`'s own deadline never overrules it."""
 
 UPSTREAM_START_TIMEOUT_S = 60  # server.py plus its tools must be up by then
 UVICORN_KWARGS = {
@@ -147,7 +153,26 @@ def _media_type(request: Request) -> str:
     return request.headers.get("content-type", "").split(";")[0].strip().lower()
 
 
-def _routes(session: VoiceSession) -> list[Route]:
+class HoldResponse(StreamingResponse):
+    """The popup's held stream; `on_exit` runs however it ends.
+
+    Sent in full, cancelled because the client left, or a write that failed:
+    the `finally` here runs in each case, so a closed tab never waits for
+    Python to collect the abandoned generator before it counts as "no".
+    """
+
+    def __init__(self, content: AsyncIterator[str], on_exit: Callable[[], None]) -> None:
+        super().__init__(content, media_type="application/x-ndjson")
+        self._on_exit = on_exit
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            self._on_exit()
+
+
+def _routes(session: VoiceSession, board: QuestionBoard) -> list[Route]:
     def page(request: Request) -> FileResponse:
         return FileResponse(HUD_PAGE, media_type="text/html")
 
@@ -158,7 +183,7 @@ def _routes(session: VoiceSession) -> list[Route]:
         return JSONResponse(_build_graph())
 
     def status(request: Request) -> JSONResponse:
-        return JSONResponse(session.status())
+        return JSONResponse({**session.status(), "question": board.public()})
 
     async def turn(request: Request) -> JSONResponse | PlainTextResponse:
         media_type = _media_type(request)
@@ -181,6 +206,60 @@ def _routes(session: VoiceSession) -> list[Route]:
             return PlainTextResponse('expected {"text": "..."}', 400)
         return _turn_response(await session.submit_text(text))
 
+    async def confirm_hold(request: Request) -> JSONResponse | StreamingResponse:
+        """The popup's held connection: it owns the question while this stays open.
+
+        Lines of JSON: `{"token"}` first, then `{"beat": seconds_left}` every
+        BEAT_S (each write also notices a closed tab), then `{"result", "reason"}`.
+        If the connection drops before a decision, the answer is "no".
+        """
+        qid = request.path_params["qid"]
+        token = board.claim(qid)
+        if token is None:
+            question = board.public()
+            if question is not None and question["id"] == qid and question["owned"]:
+                return JSONResponse({"owned": True}, status_code=409)
+            return JSONResponse({"error": "not pending"}, status_code=409)
+
+        async def lines() -> AsyncIterator[str]:
+            yield json.dumps({"token": token}) + "\n"
+            while True:
+                result = await board.wait_result(qid, BEAT_S)
+                if result is not None:
+                    yes, reason = result
+                    yield json.dumps(
+                        {"result": "yes" if yes else "no", "reason": reason}
+                    ) + "\n"
+                    return
+                # Each beat is a write: on a closed tab it fails, and the
+                # response ends (ASGI 2.4); under 2.3 Starlette cancels it.
+                beat = round(board.seconds_left(qid), 1)
+                yield json.dumps({"beat": beat}) + "\n"
+
+        # However the response ends, the drop runs: a no-op once decided.
+        return HoldResponse(lines(), on_exit=lambda: board.drop(qid, token))
+
+    async def confirm_answer(request: Request) -> JSONResponse | PlainTextResponse:
+        """Only the person at the HUD answers here. Claude Code, or any other
+        program, must never POST to this route, not even in its own test runs:
+        the Origin check stops browsers, not local programs. Tests use
+        TestClient in-process.
+
+        Body `{"token": "...", "yes": true|false}`. It counts only for the open
+        question, with the owner tab's token, before the deadline; anything else
+        is a 409 and changes nothing.
+        """
+        qid = request.path_params["qid"]
+        try:
+            body = json.loads(await request.body())
+            token, yes = body["token"], body["yes"]
+        except (ValueError, TypeError, KeyError):
+            token = yes = None
+        if not isinstance(token, str) or not isinstance(yes, bool):
+            return PlainTextResponse('expected {"token": "...", "yes": true|false}', 400)
+        ok = board.answer(qid, token, yes)
+        return JSONResponse({"ok": ok}, status_code=200 if ok else 409)
+
     async def reset(request: Request) -> JSONResponse:
         ok = await session.reset()
         return JSONResponse({"ok": ok}, status_code=200 if ok else 409)
@@ -192,6 +271,8 @@ def _routes(session: VoiceSession) -> list[Route]:
         Route("/api/voice/status", status),
         Route("/api/voice/turn", turn, methods=["POST"]),
         Route("/api/voice/reset", reset, methods=["POST"]),
+        Route("/api/voice/confirm/{qid}/hold", confirm_hold, methods=["POST"]),
+        Route("/api/voice/confirm/{qid}/answer", confirm_answer, methods=["POST"]),
     ]
 
 
@@ -224,8 +305,12 @@ async def _keep_serving(session: VoiceSession, worker: Callable[[], Awaitable[No
 
 
 def create_app(
-    session: VoiceSession, worker: Callable[[], Awaitable[None]]
+    session: VoiceSession,
+    worker: Callable[[], Awaitable[None]],
+    board: QuestionBoard | None = None,
 ) -> Starlette:
+    board = board or QuestionBoard()
+
     @asynccontextmanager
     async def lifespan(app: Starlette) -> AsyncIterator[None]:
         async with anyio.create_task_group() as tg:
@@ -233,16 +318,18 @@ def create_app(
             yield
             tg.cancel_scope.cancel()
 
-    app = Starlette(routes=_routes(session), lifespan=lifespan)
+    app = Starlette(routes=_routes(session, board), lifespan=lifespan)
+    app.state.board = board
     app.add_middleware(OriginGuard)
     return app
 
 
-async def real_worker(session: VoiceSession) -> None:
+async def real_worker(session: VoiceSession, board: QuestionBoard) -> None:
     """Connect to server.py, then hold one Claude conversation for the session."""
-    confirmer = AnnouncingConfirmer(
-        TerminalConfirmer(), session.on_confirm_ask, session.on_confirm_done
+    asker = FirstAnswerConfirmer(
+        terminal_for(), HudConfirmer(board, HUD_TIMEOUT_S)
     )
+    confirmer = AnnouncingConfirmer(asker, session.on_confirm_ask, session.on_confirm_done)
     # The deadline covers start-up only; it is lifted once the session runs.
     with anyio.CancelScope(
         deadline=anyio.current_time() + UPSTREAM_START_TIMEOUT_S
@@ -267,7 +354,8 @@ def main() -> None:
     session = VoiceSession(load_transcriber(os.environ.get("VOICE_STT_DEVICE", "auto")))
     # After loading: Hugging Face logs through its own handler during the load.
     logging.basicConfig(format="%(levelname)s %(name)s: %(message)s")
-    app = create_app(session, lambda: real_worker(session))
+    board = QuestionBoard()
+    app = create_app(session, lambda: real_worker(session, board), board)
     print(f"Voice HUD at {ORIGIN}")
     uvicorn.run(app, **UVICORN_KWARGS)
 
